@@ -400,13 +400,19 @@ class Disk:
 
         This is only here because it is quick, and true for almost all files.
         """
-        path = file.path
-        if file.records or ":" in path or path.removesuffix("\\") in self._named_streams:
+        if file.records:
+            return False
+        owner, colon, name = file.path.removesuffix("\\").partition(":")
+        streams = self._named_streams.get(owner)
+        if colon:
+            if streams != [file] or owner in self._files or f"{owner}\\" in self._files:
+                return False
+        elif streams:
             return False
         others = self._most_others if file.others is None else file.others[0]
         # It could have a list from earlier on, and a move adds up to two extents.
         most = (len(file.extents) + 2) * records.LONGEST_RUN + 1
-        return (others + records.extents_attribute_size(most, len(records.INDEX))
+        return (others + records.extents_attribute_size(most, max(len(name), len(records.INDEX)))
                 + records.extents_attribute_size(1) <= self._capacity)
 
     def _look_up_records(self, file):

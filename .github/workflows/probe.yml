@@ -1,6 +1,6 @@
 name: Probe
 
-# Temporary: runs tests/probe_windows.py, see there. One job for each group of probes, each
+# Temporary, now with the final code: runs tests/probe_windows.py, see there. One job for each group of probes, each
 # with a virtual disk of its own, so that they run side by side.
 on:
   push:
