@@ -17,7 +17,7 @@ from simulator import sizes
 from simulator.disk import Disk, DiskError, File, MoveError
 from simulator.drawing import draw, overview, parse_drawing
 from simulator.drives import DRIVES, Clock, Drive, reading_time
-from simulator.generate import PROFILES, make_disk, make_puzzle
+from simulator.generate import PROFILES, make_disk, make_puzzle, system_files
 from simulator.maps import MapError, read_map, write_map
 from simulator.ntfs import Ntfs
 from simulator.runs import Gaps
@@ -508,6 +508,15 @@ def test_made_up_disks(profile):
 
     assert extents(make_disk(profile, 2 ** 31, seed=1)) == extents(disk)
     assert extents(make_disk(profile, 2 ** 31, seed=2)) != extents(disk)
+
+
+@pytest.mark.parametrize("size", [2 ** 19, 2 ** 30, 6 * 2 ** 30 + 4096, 2 ** 37, 2 ** 44])
+def test_system_files_fit_on_disks_of_any_size(size):
+    clusters = size // 4096
+    for profile in PROFILES.values():
+        disk = Disk(clusters, system_files(clusters, profile))
+        _, start, count = disk.file("\\$MFT").extents[0]
+        assert disk.is_free(start + count, 1)
 
 
 def test_made_up_disk_without_space():

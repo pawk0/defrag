@@ -129,26 +129,23 @@ class Usage:
 
 
 def system_files(clusters, profile):
-    """Return the files that a volume has from the start and that stay where they are.
-
-    The $MFT is the last one, as NTFS keeps the space behind it free for as long as it can.
-    """
+    """Return the files that a volume has from the start and that stay where they are."""
     mft_start = MFT_START if clusters > 2 * MFT_START else clusters // 3
     mean_file = 2.718 ** (profile.spread ** 2 / 2) * profile.typical_file
-    files = clusters * CLUSTER_SIZE / mean_file
-    sizes = [
-        ("pagefile.sys", int(clusters * profile.page_file)),
-        ("$LogFile", min(clusters // 100 + 1, 64 * MIB // CLUSTER_SIZE)),
-        ("$Bitmap", clusters // 8 // CLUSTER_SIZE + 1),
-        ("$MFT", int(files * KIB / CLUSTER_SIZE) + 64),
+    mft_size = int(clusters * CLUSTER_SIZE / mean_file * KIB / CLUSTER_SIZE) + 64
+    log_size = min(clusters // 100 + 1, 64 * MIB // CLUSTER_SIZE)
+    bitmap_size = clusters // 8 // CLUSTER_SIZE + 1
+    # Nothing is directly behind the $MFT, as NTFS keeps files out of there.
+    places = [
+        ("$Boot", 0, 2),
+        ("$LogFile", mft_start - bitmap_size - log_size, log_size),
+        ("$Bitmap", mft_start - bitmap_size, bitmap_size),
+        ("$MFT", mft_start, mft_size),
+        ("pagefile.sys", max(clusters * 2 // 3, mft_start + mft_size),
+         int(clusters * profile.page_file)),
     ]
-    system = [File("\\$Boot", [(0, 0, 2)], SYSTEM_FILE)]
-    lcn = mft_start - sum(count for _, count in sizes[:-1])
-    for name, count in sizes:
-        if count:
-            system.append(File(f"\\{name}", [(0, lcn, count)], SYSTEM_FILE))
-            lcn += count
-    return system
+    return [File(f"\\{name}", [(0, lcn, count)], SYSTEM_FILE)
+            for name, lcn, count in places if count]
 
 
 def make_disk(profile, size=None, full=None, seed=0):
@@ -163,8 +160,8 @@ def make_disk(profile, size=None, full=None, seed=0):
 def use(volume, profile, used, seed=0):
     """Write and delete files as a profile describes, until used clusters are in use.
 
-    The volume is mounted again each time that space has been freed. A real one often is
-    not, and gets more fragmented then.
+    The volume is mounted again each time that files have been deleted. A real one often is
+    not, and then more of its gaps stay unused.
     """
     used = min(used, volume.disk.clusters - volume.disk.reserved)
     usage = Usage(volume, profile, random.Random(seed))

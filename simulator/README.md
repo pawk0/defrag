@@ -15,7 +15,8 @@ uv run simulate.py bench
 - `check` runs algorithms on 1000 tiny disks with files in random pieces, some of them
   completely full or without space that can be used, and reports the first one where
   something goes wrong. Pass its number to `watch` to see what happened.
-- `bench` compares algorithms on larger disks. Without `--disk` it uses four made-up ones.
+- `bench` compares algorithms on larger disks. Without `--disk` it uses four made-up ones
+  (see [how real they are](#how-real-the-made-up-disks-are)).
 - `show` prints what a disk looks like, with `--after ALGORITHM` how that leaves it.
 - `new` makes up a disk of another size or fill level and saves it as a map.
 
@@ -138,5 +139,34 @@ Not simulated: other programs that use the disk in the meantime, so a real tool 
 to expect that a gap is gone by the time it wants to use it. Files that are so small that
 they are stored in the MFT have no clusters and do not appear.
 
-The made-up disks come from writing, extending and deleting files at random. New files go
-to gaps in a way that resembles NTFS, but it is an approximation.
+## How real the made-up disks are
+
+They come from writing, extending and deleting files at random. `ntfs.py` chooses the
+clusters like Windows Server 2025 does:
+
+- NTFS only knows some of the gaps, and puts a file into the smallest one of them that is
+  large enough. When a volume is mounted these are the 64 longest gaps in each 128 MiB. Space
+  that is freed later is mostly not used until the known gaps have run out.
+- A program that writes a file in small steps gets clusters for each step separately, so the
+  file ends up in many pieces if there are small gaps.
+- The space behind the `$MFT`, up to 200 MiB, is kept free until there is hardly any other.
+
+These are the averages for 8 disks of 512 MiB each (7 for `full`), and for the same
+operations on a real volume. The largest gap does not include the space behind the `$MFT`.
+
+| | | fragmented | extra pieces | gaps | largest gap (clusters) |
+|---|---|---|---|---|---|
+| `system` | simulator | 60 | 386 | 304 | 9202 |
+| | Windows | 62 | 384 | 304 | 9537 |
+| `busy` | simulator | 141 | 1554 | 436 | 1592 |
+| | Windows | 144 | 1588 | 434 | 1379 |
+| `media` | simulator | 10 | 185 | 48 | 596 |
+| | Windows | 11 | 173 | 47 | 1887 |
+| `full` | simulator | 78 | 923 | 89 | 22 |
+| | Windows | 78 | 1010 | 96 | 950 |
+
+On a volume that is almost full, Windows leaves larger gaps than the simulator. What
+programs do is still made up. In particular, files that grow are written in steps of 4 KiB,
+and the volume is mounted again each time that files have been deleted. A real volume that is
+in use for longer than that has more unused gaps. To see how an algorithm does on a disk that
+was really used, make a map of one.

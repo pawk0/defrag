@@ -380,7 +380,6 @@ def test_made_up_disks_are_as_fragmented_as_real_ones(work, map_disk, name):
     use(RealNtfs(disk, work.dir), PROFILES[name], used)
     simulated = fragmentation(disk)
     real = fragmentation(map_disk("--names")[0], path_in_map(work.dir) + "\\")
-    print(simulated, real)
     # Single files end up elsewhere, as NTFS also needs space for itself in between.
     assert simulated == pytest.approx(real, rel=0.3)
 
