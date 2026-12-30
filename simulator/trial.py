@@ -5,9 +5,10 @@ import traceback
 from dataclasses import dataclass
 from pathlib import Path
 
-from simulator.disk import Disk, DiskError
+from simulator.disk import MFT, Disk, DiskError, merge_extents
 from simulator.drives import Clock, reading_time
 from simulator.generate import make_puzzle
+from simulator.records import LIST, owner_path
 
 # An algorithm that moves everything this many times over is not going to finish.
 MOST_MOVES_PER_CLUSTER = 100
@@ -54,11 +55,11 @@ class Trial:
     problem: str | None = None  # what the algorithm did wrong
 
 
-def run_trial(algorithm, original, before, drive, on_move=None):
+def run_trial(algorithm, original, before, drive, on_move=None, on_take=None):
     """Run an algorithm on a copy of a disk.
 
     before is the Layout of the original. on_move is called after each move, with the disk
-    followed by the arguments of Disk.on_move.
+    followed by the arguments of Disk.on_move, and on_take likewise when NTFS took clusters.
     """
     disk = original.copy()
     trial = Trial(disk)
@@ -75,6 +76,8 @@ def run_trial(algorithm, original, before, drive, on_move=None):
             raise EndlessMoves("it moved everything many times over and still went on")
 
     disk.on_move = count_move
+    if on_take:
+        disk.on_take = lambda *args: on_take(disk, *args)
     started = time.perf_counter()
     try:
         algorithm.run(disk)
@@ -89,10 +92,17 @@ def run_trial(algorithm, original, before, drive, on_move=None):
         trial.problem = damage
         return trial
     trial.layout = measure(disk, drive)
-    if not trial.problem and trial.layout.extra_pieces > before.extra_pieces:
+    # If the MFT has grown, it can be in the only place that was large enough for a file.
+    if not trial.problem and trial.layout.extra_pieces > before.extra_pieces and (
+        mft_size(disk) == mft_size(original)
+    ):
         trial.problem = (f"the files are in {trial.layout.extra_pieces - before.extra_pieces} "
                          "more pieces than before")
     return trial
+
+
+def mft_size(disk):
+    return sum(file.clusters for file in disk.files if file.path == MFT)
 
 
 def describe_error(exc):
@@ -107,17 +117,26 @@ def describe_error(exc):
 def find_damage(original, disk):
     """Return what is wrong with a disk that can only differ in where files are, or None.
 
+    NTFS may also have taken clusters for the MFT and for the lists of files.
     Disk.move does not let this happen, but an algorithm might have changed the disk in
     another way.
     """
     old = {file.path: file for file in original.files}
     new = {file.path: file for file in disk.files}
-    if old.keys() != new.keys():
+    if old.keys() - new.keys() or any(
+        not path.endswith(LIST) or owner_path(path) not in map(owner_path, old)
+        for path in new.keys() - old.keys()
+    ):
         return "there are not the same files on the disk as before"
     for path, file in new.items():
-        if file.fixed != old[path].fixed or (
-            file.fixed and file.extents != old[path].extents
-        ):
+        before = old.get(path, file)
+        extents = file.extents
+        if path == MFT:  # may have grown
+            extents = merge_extents([
+                (vcn, lcn, min(count, before.clusters - vcn))
+                for vcn, lcn, count in extents if vcn < before.clusters
+            ])
+        if file.fixed != before.fixed or (file.fixed and extents != before.extents):
             return f"{path} is no longer where it was, but it cannot be moved"
         if file.movable:
             end = 0
@@ -125,7 +144,9 @@ def find_damage(original, disk):
                 if vcn != end:
                     break
                 end += count
-            if end != old[path].clusters:
+            if end != file.clusters or end < before.clusters or (
+                end > before.clusters and not path.endswith(LIST)
+            ):
                 return f"{path} is no longer complete"
     try:
         gaps = disk.copy().gaps()
@@ -149,17 +170,21 @@ def clusters_of(disk):
 def replay(disk, moves):
     """Carry out [(path, vcn, sources, lcn), ...] one cluster at a time.
 
+    The first cluster of a source is None if NTFS has taken the target for itself.
     Does the same as Disk.move in the simplest possible way, as a second opinion on it.
     """
     clusters = clusters_of(disk)
     for path, vcn, sources, target in moves:
         for start, count in sources:
             for i in range(count):
-                if clusters[start + i] != (path, vcn + i) or clusters[target + i] is not None:
+                if clusters[target + i] is not None or (
+                    start is not None and clusters[start + i] != (path, vcn + i)
+                ):
                     raise DiskError(f"{path} was moved in a way that Windows would refuse")
             for i in range(count):
-                clusters[target + i] = clusters[start + i]
-                clusters[start + i] = None
+                clusters[target + i] = path, vcn + i
+                if start is not None:
+                    clusters[start + i] = None
             vcn += count
             target += count
     return clusters
@@ -170,7 +195,9 @@ def check_puzzle(algorithm, number, drive):
     disk = make_puzzle(number)
     moves = []
     trial = run_trial(algorithm, disk, measure(disk, drive), drive,
-                      lambda _, file, *move: moves.append((file.path, *move)))
+                      lambda _, file, *move: moves.append((file.path, *move)),
+                      lambda _, file, vcn, lcn, count: moves.append(
+                          (file.path, vcn, [(None, count)], lcn)))
     try:
         if not trial.problem and replay(disk, moves) != clusters_of(trial.disk):
             trial.problem = "the moves do not lead to what is on the disk now"

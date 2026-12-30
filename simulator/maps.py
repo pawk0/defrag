@@ -4,14 +4,15 @@ A map is gzipped text. The first line describes the volume and each further line
 file, folder index or other NTFS stream that has clusters, all as JSON:
 
     {"format": "defrag map", "version": 1, "cluster_size": 4096, "clusters": 1000,
-     "reserved": 100}
+     "reserved": 100, "record_size": 1024, "free_records": 50}
     {"path": "\\\\a.txt", "extents": [[500, 8], [120, 3]], "modified": 1700000000}
     {"path": "\\\\$Boot", "extents": [[0, 2]], "fixed": "system file"}
 
 Extents are [first cluster, cluster count] in file order. The first cluster is -1 for a
 hole in a compressed or sparse file. "fixed" says why something cannot be moved. The
 clusters that nothing in the map claims are free. Windows keeps as many of them as
-"reserved" says to itself. In older maps that is missing, and Disk assumes the usual.
+"reserved" says to itself. "free_records" of "record_size" bytes each can be used in the
+MFT before it has to grow. In older maps these three are missing, and Disk assumes the usual.
 """
 
 import gzip
@@ -19,6 +20,7 @@ import json
 import zlib
 
 from simulator.disk import Disk, DiskError, File
+from simulator.records import USUAL_SIZE
 
 HEADER = {"format": "defrag map", "version": 1}
 HOLE = -1
@@ -32,7 +34,8 @@ def write_map(path, disk):
     """Write a map. Refuses to overwrite an existing file."""
     with gzip.open(path, "xt", encoding="utf-8", newline="\n") as out:
         header = {**HEADER, "cluster_size": disk.cluster_size, "clusters": disk.clusters,
-                  "reserved": disk.reserved}
+                  "reserved": disk.reserved, "record_size": disk.record_size,
+                  "free_records": disk.free_records}
         out.write(json.dumps(header) + "\n")
         for file in disk.files:
             extents = []
@@ -73,7 +76,8 @@ def read_map(path):
                 raise MapError(f"{path} is a disk map of version {header['version']}, but "
                                f"only version {HEADER['version']} is supported")
             return Disk(header["clusters"], [read_file(json.loads(line)) for line in lines],
-                        header["cluster_size"], header.get("reserved"))
+                        header["cluster_size"], header.get("reserved"),
+                        header.get("record_size", USUAL_SIZE), header.get("free_records"))
     except (gzip.BadGzipFile, zlib.error, EOFError, ValueError, KeyError, TypeError) as exc:
         raise MapError(f"{path} is not a disk map, or it is damaged: {exc!r}") from exc
     except DiskError as exc:

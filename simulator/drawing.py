@@ -1,15 +1,18 @@
 """Small disks written as text, and an overview of large ones.
 
 In a drawing such as "AAB.#.A", each character is a cluster: a letter or digit is a file
-(this A is in two pieces), "." is free and "#" cannot be moved.
+(this A is in two pieces), "." is free and "#" cannot be moved. While algorithms run, "+"
+can appear: a list that NTFS makes for a file in many pieces.
 """
 
 import re
 
 from simulator.disk import Disk, File
+from simulator.records import LIST
 
 FREE = "."
 FIXED = "#"
+OF_NTFS = "+"
 NAMES = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
 
 
@@ -28,12 +31,19 @@ def parse_drawing(drawing):
     ])
 
 
+def symbol(file):
+    """Return the character for a file whose name has only one, or that is special."""
+    if file.path.endswith(LIST):
+        return OF_NTFS
+    return file.path[-1] if file.movable else FIXED
+
+
 def draw(disk):
-    """Return the drawing of a disk whose files all have names of one character."""
+    """Return the drawing of a disk whose files can all be drawn."""
     clusters = [FREE] * disk.clusters
     for file in disk.files:
         for _, lcn, count in file.extents:
-            clusters[lcn:lcn + count] = file.path[-1] * count
+            clusters[lcn:lcn + count] = symbol(file) * count
     return "".join(clusters)
 
 
