@@ -25,6 +25,7 @@ import diskmap
 import simulate
 import volumes
 from simulator.disk import MoveError
+from simulator.generate import PROFILES, Usage
 
 DRIVE = tw.DRIVE
 K32 = volumes.load_kernel32() if sys.platform == "win32" else None
@@ -458,17 +459,24 @@ def probe_random_moves(full=False):
 
 
 def fill(base, leave):
-    """Take all space but a few clusters, most of it in one file."""
-    for i in range(500):
-        disk, _ = take_map()
-        gap = disk.largest_gap()
-        if disk.free <= leave or not gap:
-            break
-        size = min(gap[1], disk.free - leave) * disk.cluster_size
-        result = tw.run("fsutil", "file", "createnew", str(base / f"filler{i}"), str(size))
+    """Take all space but a few clusters."""
+    disk, _ = take_map()
+    size = disk.free - leave
+    number = 0
+    while size > 0:
+        path = base / f"filler{number}"
+        result = tw.run("fsutil", "file", "createnew", str(path), str(size * tw.CLUSTER))
         if result.returncode:
-            print("  fill:", result.stdout.strip())
-            break
+            path.unlink(missing_ok=True)
+            size //= 2
+            continue
+        number += 1
+        flush()
+        size = min(size, sum(count for _, count in gaps_now()) - leave)
+    disk, _ = take_map()
+    info = tw.run("fsutil", "fsinfo", "ntfsinfo", DRIVE).stdout
+    print(f"  filled with {number} files, bitmap has {disk.free} free;",
+          "; ".join(re.findall(r"(?:Free Clusters|Total Reserved|Reserved For)[^\n]*", info)))
 
 
 def probe_full_volume():
@@ -500,14 +508,22 @@ def probe_algorithms_on_a_full_volume():
         cleanup(base)
 
 
+def mft_zone():
+    info = tw.run("fsutil", "fsinfo", "ntfsinfo", DRIVE).stdout
+    return [int(value, 16) for value in re.findall(
+        r"Mft Zone \w+\s*:\s*0x([0-9a-f]+)", info, re.IGNORECASE)]
+
+
 def probe_new_files():
     """Where new files go, compared with Disk.create and Disk.extend."""
     rng = random.Random(3)
     base = folder("allocation")
     paths = [write(base / f"{i}.bin", rng.choice([3, 10, 20, 40, 100])) for i in range(80)]
-    # Side by side, then a hole for every second one
     disk, _ = take_map()
-    lcn = max(disk.gaps(), key=lambda gap: gap[1])[0] + 100
+    zone = mft_zone()
+    lcn = max((gap for gap in disk.gaps() if gap[0] + gap[1] <= zone[0]),
+              key=lambda gap: gap[1])[0] + 100
+    print("  zone", zone, "holes from", lcn)
     for path in paths:
         count = disk.file(in_map(path)).clusters
         assert not move(path, lcn, 0, count)
@@ -521,13 +537,14 @@ def probe_new_files():
         path.touch()
         disk, _ = take_map()
         best = disk.create("\\guess", count)
+        gaps = dict(take_map()[0].gaps())
         write(path, count)
         actual = take_map()[0].file(in_map(path)).extents
+        size = next((n for g, n in gaps.items() if g <= actual[0][1] < g + n), 0)
         same["create", actual == best.extents] += 1
-        if i < 15:
-            gap = [g for g in take_map()[0].gaps() if g[0] == sum(actual[-1][1:])]
-            print(f"  {count} clusters: simulated {short(best.extents)}, windows {short(actual)}"
-                  f" (free behind it: {gap[0][1] if gap else 0})")
+        if i < 12:
+            print(f"  {count} clusters: simulated {short(best.extents)}, windows "
+                  f"{short(actual)} (in a gap of {size})")
     for i in range(40):
         path = base / f"new {i}.bin"
         disk, _ = take_map()
@@ -541,11 +558,210 @@ def probe_new_files():
             os.fsync(stream.fileno())
         actual = take_map()[0].file(in_map(path)).extents
         same["extend", actual == file.extents] += 1
-        if i < 15:
+        if i < 8:
             print(f"  {count} more after {short(before)}: simulated {short(file.extents)}, "
                   f"windows {short(actual)}")
     print(f"  same place: {dict(same)}")
     cleanup(base)
+
+
+def probe_usage():
+    """Write, extend and delete the same files as a made-up disk has, on a real volume."""
+    for name, keep_open in ("busy", False), ("busy", True), ("system", False):
+        base = folder("usage")
+        disk, _ = take_map()
+        operations = []
+        create, extend, delete = disk.create, disk.extend, disk.delete
+        inside = []
+
+        def new_create(path, count, *times, create=create, inside=inside, log=operations):
+            log.append(("create", path, count))
+            inside.append(1)
+            file = create(path, count, *times)
+            inside.pop()
+            return file
+
+        def new_extend(file, count, extend=extend, inside=inside, log=operations):
+            if not inside:
+                log.append(("extend", file.path, count))
+            extend(file, count)
+
+        def new_delete(file, delete=delete, log=operations):
+            log.append(("delete", file.path, 0))
+            delete(file)
+
+        disk.create, disk.extend, disk.delete = new_create, new_extend, new_delete
+        profile = PROFILES[name]
+        usage = Usage(disk, profile, random.Random(0))
+        used = int(disk.clusters * min(profile.full, 0.75))
+        usage.fill(used)
+        while usage.files and usage.written < used * 2:
+            usage.clean_up(int(used * 0.85))
+            usage.fill(used)
+        began = time.perf_counter()
+        handles_open = {}
+        failed = collections.Counter()
+        zeros = bytes(tw.CLUSTER * 256)
+        for kind, path, count in operations:
+            target = Path(f"{base}{path}")
+            try:
+                if path.endswith("\\"):
+                    if kind == "create":
+                        target.mkdir(parents=True, exist_ok=True)
+                    continue
+                if kind == "delete":
+                    if target in handles_open:
+                        handles_open.pop(target).close()
+                    target.unlink(missing_ok=True)
+                    continue
+                target.parent.mkdir(parents=True, exist_ok=True)
+                file = handles_open.pop(target, None) or target.open("ab")
+                for at in range(0, count, 256):
+                    file.write(zeros[:min(count - at, 256) * tw.CLUSTER])
+                file.flush()
+                if keep_open:
+                    handles_open[target] = file
+                    if len(handles_open) > 6:
+                        handles_open.pop(next(iter(handles_open))).close()
+                else:
+                    os.fsync(file.fileno())
+                    file.close()
+            except OSError as exc:
+                failed[str(exc)[:40]] += 1
+        for file in handles_open.values():
+            file.close()
+        actual, _ = take_map()
+        own = in_map(base) + "\\"
+        print(f"  {name}, files {'kept open' if keep_open else 'closed after each write'}: "
+              f"{len(operations)} operations in {time.perf_counter() - began:.0f} s, "
+              f"failed {dict(failed)}")
+        for title, which, files in [
+            ("simulated", disk, [f for f in disk.files if f.movable]),
+            ("windows  ", actual, [f for f in actual.files
+                                   if f.movable and f.path.startswith(own)]),
+        ]:
+            pieces = [f.fragments for f in files if not f.path.endswith("\\")]
+            gaps = which.gaps()
+            print(f"    {title}: {len(pieces)} files, {sum(p > 1 for p in pieces)} fragmented, "
+                  f"{sum(pieces) - len(pieces)} extra pieces, {len(gaps)} gaps, "
+                  f"{sum(n < 16 for _, n in gaps)} of them under 16 clusters, "
+                  f"largest {which.largest_gap()[1]}, {which.free} free")
+        cleanup(base)
+
+
+def probe_big_refused():
+    """Is a large move that fails near its end refused as a whole?"""
+    base = folder("refused")
+    blocker = write(base / "blocker.bin", 1)
+    path = write(base / "a.bin", 50000)
+    pieces = write(base / "pieces.bin", 6000)
+    disk, _ = take_map()
+    space = max(disk.gaps(), key=lambda gap: gap[1])[0] + 2000
+    file = disk.file(in_map(pieces))
+    for vcn in range(6000):
+        assert not move(pieces, space + 2 * vcn, vcn, 1)
+    space += 20000
+    for own, count in (path, 50000), (pieces, 6000):
+        print("  blocker:", move(blocker, space + count - 5, 0, 1))
+        before = take_map()[0].file(in_map(own)).extents
+        result = move(own, space, 0, count)
+        after, _ = take_map()
+        file = after.file(in_map(own))
+        moved = sum(n for _, lcn, n in file.extents if space <= lcn < space + count)
+        print(f"  {count} clusters in {len(before)} extents, last ones not free: {result}; "
+              f"{moved} clusters were moved anyway")
+        # and with a target that ends after the volume
+        end = after.clusters
+        result = move(own, end - count + 5, 0, count)
+        file = take_map()[0].file(in_map(own))
+        moved = sum(n for _, lcn, n in file.extents if lcn >= end - count + 5)
+        print(f"  past the end of the volume: {result}; {moved} clusters were moved anyway")
+    cleanup(base)
+
+
+def probe_metadata():
+    """When do lists of extents take clusters, and does the MFT grow?"""
+    base = folder("metadata")
+    path = write(base / "a.bin", 6000)
+    disk, _ = take_map()
+    file = disk.file(in_map(path))
+    space = max(disk.gaps(), key=lambda gap: gap[1])[0] + 5000
+    for vcn in range(6000):
+        assert not move(path, space + 2 * vcn, vcn, 1)
+        disk.move(file, space + 2 * vcn, vcn, 1)
+        if vcn % 500 == 499:
+            now, _ = take_map()
+            lists = [f.clusters for f in now.files if "ATTRIBUTE_LIST" in f.path]
+            print(f"  {vcn + 1} pieces: clusters of the list {lists}, MFT "
+                  f"{now.file(chr(92) + '$MFT').clusters}")
+    compare("one file in 6000 pieces", disk)
+    paths = [write(base / f"many{i}.bin", 1500) for i in range(20)]
+    disk, _ = take_map()
+    space += 15000
+    for i, path in enumerate(paths):
+        file = disk.file(in_map(path))
+        with handles(path) as (volume, handle):
+            for vcn in range(1500):
+                lcn = space + 3000 * i + 2 * vcn
+                disk.move(file, lcn, vcn, 1)
+                data = tw.MoveFileData(handle, vcn, lcn, 1)
+                assert not volumes.device_control(K32, volume, tw.FSCTL_MOVE_FILE, data)[0]
+    compare("20 files in 1500 pieces each", disk)
+    cleanup(base)
+
+
+def probe_journal():
+    print("  ", tw.run("fsutil", "usn", "createjournal", "m=1000000", "a=100000", DRIVE).stdout)
+    probe_random_moves()
+
+
+def probe_wof():
+    """Files compressed by compact /exe, as those of Windows can be."""
+    base = folder("wof")
+    path = base / "program.exe"
+    path.write_bytes(b"".join(os.urandom(100) + bytes(400) for _ in range(2000)))
+    print("  ", tw.run("compact", "/c", "/exe:xpress4k", str(path)).stdout.strip()[-120:])
+    disk, _ = take_map()
+    for file in disk.files:
+        if file.path.startswith("\\wof"):
+            lcn = max(disk.gaps(), key=lambda gap: gap[1])[0] + 500
+            print(f"  {file.path} {short(file.extents)} fixed={file.fixed}: "
+                  f"move {move(real(file), lcn, 0, file.clusters) or 'accepted'}")
+    cleanup(base)
+
+
+def probe_snapshot():
+    """A volume with a shadow copy, as system drives have for restore points."""
+    base = folder("snapshot")
+    paths = [write(base / f"{i}.bin", 2000) for i in range(20)]
+    flush()
+    result = tw.run("vssadmin", "create", "shadow", f"/for={DRIVE}")
+    print("  ", " ".join(result.stdout.split())[-200:])
+    disk, _ = take_map()
+    for file in disk.files:
+        if "System Volume Information" in file.path:
+            print(f"  {file.path}: {file.clusters} clusters, fixed={file.fixed}")
+    enable_privilege("SeBackupPrivilege")
+    for file in list(disk.files):
+        if "System Volume Information" in file.path and file.movable:
+            lcn = sum(disk.largest_gap()) - file.clusters - 50
+            error = move(real(file), lcn, 0, file.clusters)
+            print(f"  move {file.path}: {error or 'accepted'}")
+    disk, _ = take_map()
+    space = sum(disk.largest_gap()) - 100000
+    results = collections.Counter()
+    for i in range(3):
+        for j, path in enumerate(paths):
+            lcn = space + (i * 20 + j) * 2003 % 90000
+            file = disk.file(in_map(path))
+            if not disk.is_free(lcn, 2000):
+                continue
+            error = move(path, lcn, 0, 2000)
+            results[error or "accepted"] += 1
+            if not error:
+                disk.move(file, lcn)
+    print("  moves:", dict(results))
+    compare("after moving with a snapshot", disk)
 
 
 def probe_times():

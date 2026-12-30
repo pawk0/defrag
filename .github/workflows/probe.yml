@@ -19,14 +19,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {unit: 4096, size: 4096, probes: "freed_clusters time_of_reuse arguments places times"}
-          - {unit: 4096, size: 4096, probes: "new_files random_moves"}
-          - {unit: 4096, size: 4096, probes: "many_fragments"}
-          - {unit: 4096, size: 4096, probes: "huge_move"}
-          - {unit: 4096, size: 4096, probes: "kinds_of_streams"}
-          - {unit: 512, size: 256, probes: "random_moves full_volume algorithms_on_a_full_volume"}
-          - {unit: 1024, size: 256, probes: "random_moves full_volume"}
-          - {unit: 64K, size: 1024, probes: "random_moves kinds_of_streams"}
+          - {unit: 4096, size: 4096, probes: "new_files wof journal"}
+          - {unit: 4096, size: 512, probes: "usage"}
+          - {unit: 4096, size: 4096, probes: "big_refused"}
+          - {unit: 4096, size: 4096, probes: "metadata"}
+          - {unit: 4096, size: 4096, probes: "snapshot"}
+          - {unit: 512, size: 256, type: vhd, probes: "random_moves full_volume algorithms_on_a_full_volume"}
+          - {unit: 1024, size: 256, type: vhd, probes: "random_moves full_volume"}
+          - {unit: 2048, size: 256, type: vhd, probes: "random_moves kinds_of_streams"}
           - {unit: 4096, size: 256, probes: "full_volume algorithms_on_a_full_volume"}
     env:
       PYTHONUTF8: "1"
@@ -39,7 +39,7 @@ jobs:
         shell: pwsh
         run: |
           @"
-          create vdisk file="$env:RUNNER_TEMP\test.vhdx" maximum=${{ matrix.size }} type=expandable
+          create vdisk file="$env:RUNNER_TEMP\test.${{ matrix.type || 'vhdx' }}" maximum=${{ matrix.size }} type=expandable
           attach vdisk
           create partition primary
           format fs=ntfs quick label=DEFRAGTEST unit=${{ matrix.unit }}
