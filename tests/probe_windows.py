@@ -103,37 +103,82 @@ def rounds(same, delete, wait=0.0, flushes=True):
     print(f"  {number} rounds")
 
 
-def probe_same():
-    rounds(same=True, delete=True)
+def largest_middle():
+    with volumes.open_volume(K32, DRIVE) as volume:
+        start, length = max(volumes.scan_volume(K32, volume)[0], key=lambda gap: gap[1])
+    return start + length // 2
 
 
-def probe_same_without_flush():
-    rounds(same=True, delete=True, flushes=False)
+def write(path, clusters):
+    with path.open("wb") as file:
+        file.write(os.urandom(clusters * tw.CLUSTER))
+        file.flush()
+        os.fsync(file.fileno())
+    return path
 
 
-def probe_same_later():
-    rounds(same=True, delete=True, wait=3)
-
-
-def probe_fresh():
-    rounds(same=False, delete=True)
-
-
-def probe_quiet():
-    rounds(same=False, delete=False)
+def probe_minimal():
+    """How little is enough for a refusal? Without any other try, 40 times each"""
+    base = Path(f"{DRIVE}\\minimal")
+    base.mkdir()
+    place = largest_middle()
+    second = write(base / "second.bin", 20)
+    home = place + 100000
+    for size in 1, 20, 1400:
+        for how in "deleted", "moved away":
+            errors = collections.Counter()
+            tries = collections.Counter()
+            for i in range(40):
+                first = write(base / "first.bin", size)
+                assert not tw.windows_move(first, place, 0, size)
+                if how == "deleted":
+                    first.unlink()
+                else:
+                    tw.windows_move(first, home, 0, size)
+                error = attempt(second, place, 0, 1)
+                errors[error] += 1
+                n = 1
+                while error and n < 1000:
+                    error = attempt(second, place, 0, 1)
+                    n += 1
+                tries[n] += 1
+                if first.exists():
+                    first.unlink()
+                tw.windows_move(second, home + 5000, 0, 20)
+                place += 1500
+                home += 1500
+            print(f"  {size} clusters {how}: first answers {dict(errors)}, "
+                  f"tries needed {dict(tries)}", flush=True)
 
 
 def probe_suite():
-    """The two tests with the most moves"""
-    tw.windows_move = patient_move
+    """Which moves of the tests are refused, now that they try again?"""
+    once = tw.try_to_move
+    log = Path("probe.log").open("w", encoding="utf-8")  # noqa: SIM115
+
+    def try_to_move(path, lcn, vcn, count):
+        global moves
+        moves += 1
+        error = once(path, lcn, vcn, count)
+        if error:
+            free = is_free(lcn, count)
+            refusals.append((error, free))
+            print(f"  {time.perf_counter() - began:.2f} s: {Path(path).parent.name}, vcn {vcn} "
+                  f"to {lcn}+{count}: error {error}, free in the bitmap: {free}", file=log,
+                  flush=True)
+        return error
+
+    tw.try_to_move = try_to_move
     results = collections.Counter()
     while time.perf_counter() - began < SECONDS:
-        code = pytest.main(["-q", "--tb=line", "-p", "no:cacheprovider", tw.__file__,
-                            "-k", "list_of_a_file or mft_grows"])
+        code = pytest.main(["-q", "--tb=short", "-p", "no:cacheprovider", tw.__file__,
+                            "-k", "not made_up and not (test_map and not overwritten)"])
         results[int(code)] += 1
-        for name in "test_list_of_a_file_in_many_pieces", "test_mft_grows_during_moves":
-            tw.run("cmd", "/c", "rd", "/s", "/q", f"{DRIVE}\\{name}")
+        for folder in Path(f"{DRIVE}\\").iterdir():
+            if folder.name.startswith("test_"):
+                tw.run("cmd", "/c", "rd", "/s", "/q", str(folder))
     print("  exit codes of pytest", dict(results))
+    print(Path("probe.log").read_text(encoding="utf-8"))
 
 
 assert "DEFRAGTEST" in tw.run("cmd", "/c", "vol", DRIVE).stdout
