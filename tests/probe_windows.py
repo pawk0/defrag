@@ -53,9 +53,28 @@ def windows_move(*args):
     if load != "quiet" and thread is None:
         thread = threading.Thread(target=keep_busy)
         thread.start()
-    once(*args)
+    path, lcn, _, count = args
+    if lcn + count <= CLUSTERS:
+        once(*args)
+        return
+    k32 = tw.volumes.load_kernel32()
+
+    def gaps():
+        with tw.volumes.open_volume(k32, tw.DRIVE) as volume:
+            found = tw.volumes.scan_volume(k32, volume)[0]
+        return [gap for gap in found if sum(gap) > CLUSTERS - 1000]
+
+    before = gaps()
+    try:
+        once(*args)
+    finally:
+        end = [extent for extent in tw.fsutil_extents(path) if extent[1] >= CLUSTERS - 1000]
+        log.append(f"  target {lcn}+{count}, volume has {CLUSTERS}; gaps before {before}, "
+                   f"after {gaps()}; at the end now {end}")
 
 
+CLUSTERS = 1048063
+log = []
 tw.windows_move = windows_move
 assert "DEFRAGTEST" in tw.run("cmd", "/c", "vol", tw.DRIVE).stdout
 while time.perf_counter() - began < 60:
@@ -74,11 +93,9 @@ while time.perf_counter() - began < 60:
         stop.clear()
         thread = None
     results[int(code)] += 1
+    print(f"  exit code {int(code)}", *log[-1:], flush=True)
+    log.clear()
     if code:
         print("\n".join(line[:300] for line in output.getvalue().splitlines()
                         if line.startswith(("E  ", "tests"))), flush=True)
-        end = 1048063 - 1000
-        extents = {path.name: tw.fsutil_extents(path) for path in base.iterdir()}
-        there = {name for name, own in extents.items() if any(lcn + n > end for _, lcn, n in own)}
-        print(f"  at the end of the volume: {sorted(there)}")
 print(f"== {name} {load}: exit codes {dict(results)}, {time.perf_counter() - began:.0f} s")

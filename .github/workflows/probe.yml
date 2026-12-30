@@ -18,9 +18,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        tests: [test_windows.py, probe_old_test.py]
-        load: [allocating, logging]
-        copy: [1, 2, 3, 4]
+        tests: [test_windows.py]
+        load: [allocating, quiet]
+        copy: [1, 2]
     env:
       PYTHONUTF8: "1"
       DEFRAG_TEST_DRIVE: "T:"
