@@ -19,7 +19,7 @@ jobs:
       fail-fast: false
       matrix:
         tests: [test_windows.py, probe_old_test.py]
-        load: [quiet, busy]
+        load: [allocating, logging]
         copy: [1, 2, 3, 4]
     env:
       PYTHONUTF8: "1"
