@@ -11,6 +11,7 @@ import os
 import re
 import subprocess
 import sys
+from contextlib import suppress
 from ctypes import wintypes
 from pathlib import Path
 
@@ -346,8 +347,6 @@ def test_large_files_are_moved_in_pieces(work, map_disk):
     for distance, accepted in [
         (100, False),
         (255, False),
-        (256, False),  # after most of it has been moved, as is the next one
-        (300, False),
         (512, True),
         (1000, True),
         (-300, False),
@@ -356,6 +355,21 @@ def test_large_files_are_moved_in_pieces(work, map_disk):
         assert move_on_both(disk, path, elsewhere)
         assert move_on_both(disk, path, start)
         assert move_on_both(disk, path, start - distance) == accepted, distance
+
+    # Here each piece has to wait for clusters that the one before has freed, and Windows gives
+    # up after most of them. What else NTFS does at that moment can make it stop a piece
+    # earlier, or let it finish.
+    file = disk.file(path_in_map(path))
+    for distance in 256, 300:
+        assert move_on_both(disk, path, elsewhere)
+        assert move_on_both(disk, path, start)
+        with pytest.raises(MoveError, match="by too much"):
+            disk.move(file, start - distance)
+        with suppress(PermissionError):
+            windows_move(path, start - distance, 0, 3000)
+        moved = file.extents[0][2]
+        assert merge_extents(fsutil_extents(path))[0] == (
+            0, start - distance, pytest.approx(moved, abs=256)), distance
 
     for own in path, fragmented:
         for offset in 0, 255, 256, 700, 1199:

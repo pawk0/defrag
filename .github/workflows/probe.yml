@@ -12,15 +12,15 @@ permissions:
 
 jobs:
   volume:
-    name: ${{ matrix.distances }} ${{ matrix.load }} ${{ matrix.copy }}
+    name: ${{ matrix.tests }} ${{ matrix.load }} ${{ matrix.copy }}
     runs-on: windows-latest
     timeout-minutes: 8
     strategy:
       fail-fast: false
       matrix:
-        distances: ["256", "300", "512", "1000", "100,255,256,300,512,1000,-300,-2999"]
+        tests: [test_windows.py, probe_old_test.py]
         load: [quiet, busy]
-        copy: [1, 2]
+        copy: [1, 2, 3, 4]
     env:
       PYTHONUTF8: "1"
       DEFRAG_TEST_DRIVE: "T:"
@@ -40,4 +40,4 @@ jobs:
           diskpart /s "$env:RUNNER_TEMP\disk.txt"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Probe
-        run: uv run --locked --group test python tests/probe_windows.py ${{ matrix.distances }} ${{ matrix.load }}
+        run: uv run --locked --group test python tests/probe_windows.py ${{ matrix.tests }} ${{ matrix.load }}

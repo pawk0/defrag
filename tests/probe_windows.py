@@ -1,13 +1,15 @@
 # pyrefly: ignore-errors
-"""Temporary: how much of a file that overlaps itself does Windows move before it refuses?
+"""Temporary: how often does the test of large moves fail?
 
-    probe_windows.py DISTANCE[,DISTANCE...] quiet|busy
+    probe_windows.py test_windows.py|probe_old_test.py quiet|busy
 
 Has the same requirements as test_windows.py.
 """
 
 import collections
-import os
+import contextlib
+import importlib
+import io
 import sys
 import threading
 import time
@@ -15,66 +17,54 @@ from pathlib import Path
 
 sys.path[:0] = [str(Path(__file__).parent), str(Path(__file__).parent.parent)]
 
-import test_windows as tw
+import pytest
 
-DISTANCES = [int(value) for value in sys.argv[1].split(",")]
-BUSY = sys.argv[2] == "busy"
-SECONDS = 60
-SIZE = 3000
-
-assert "DEFRAGTEST" in tw.run("cmd", "/c", "vol", tw.DRIVE).stdout
-base = Path(f"{tw.DRIVE}\\probe")
-base.mkdir()
-path = base / "a.bin"
-path.write_bytes(os.urandom(SIZE * tw.CLUSTER))
-gap, _ = max(tw.list_gaps(), key=lambda gap: gap[1])
-start, elsewhere = gap + 1000, gap + 10000
-stop = False
+name, load = sys.argv[1:]
+tw = importlib.import_module(name.removesuffix(".py"))
+began = time.perf_counter()
+results = collections.Counter()
+once = tw.windows_move
+base = Path(f"{tw.DRIVE}\\busy")
+stop = threading.Event()
+thread = None
 
 
 def keep_busy():
     i = 0
-    while not stop:
+    while not stop.is_set():
         other = base / f"other{i % 20}.bin"
         other.unlink(missing_ok=True)
         other.write_bytes(bytes(20 * tw.CLUSTER))
         i += 1
 
 
-def attempt(lcn):
-    """Return (error, clusters that are in their new place, milliseconds)."""
-    began = time.perf_counter()
-    try:
-        tw.windows_move(path, lcn, 0, SIZE)
-        error = 0
-    except OSError as exc:
-        error = exc.winerror
-    took = (time.perf_counter() - began) * 1000
-    moved = sum(count for vcn, at, count in tw.fsutil_extents(path) if at == lcn + vcn)
-    return error, moved, took
+def windows_move(*args):
+    # Not earlier, as nothing may change while the test makes its map
+    global thread
+    if load == "busy" and thread is None:
+        thread = threading.Thread(target=keep_busy)
+        thread.start()
+    once(*args)
 
 
-thread = threading.Thread(target=keep_busy)
-if BUSY:
-    thread.start()
-results = collections.defaultdict(collections.Counter)
-times = collections.defaultdict(list)
-began = time.perf_counter()
-while time.perf_counter() - began < SECONDS:
-    for distance in DISTANCES:
-        for name, lcn in [("elsewhere", elsewhere), ("back", start), (distance, start - distance)]:
-            for i in range(10):
-                error, moved, took = attempt(lcn)
-                results[name, "again" if i else "first"][error, moved] += 1
-                times[name, error, moved].append(took)
-                if name == distance or not error:
-                    break
-stop = True
-if BUSY:
-    thread.join()
-for key, counts in results.items():
-    print(f"== {sys.argv[1:]} {key}: (error, moved): {dict(counts.most_common())}")
-for key, values in times.items():
-    values.sort()
-    print(f"  {key}: {len(values)} times, ms: {values[0]:.0f} to {values[-1]:.0f}, "
-          f"median {values[len(values) // 2]:.0f}")
+tw.windows_move = windows_move
+assert "DEFRAGTEST" in tw.run("cmd", "/c", "vol", tw.DRIVE).stdout
+while time.perf_counter() - began < 60:
+    # This only ever formats what the check above has found to be the throwaway volume.
+    result = tw.run("cmd", "/c", "format", tw.DRIVE, "/FS:NTFS", "/Q", "/V:DEFRAGTEST", "/Y", "/X")
+    assert not result.returncode, result.stdout + result.stderr
+    base.mkdir()
+    output = io.StringIO()
+    with contextlib.redirect_stdout(output):
+        code = pytest.main(["-q", "--tb=short", "-p", "no:cacheprovider", tw.__file__,
+                            "-k", "test_large_files"])
+    if thread:
+        stop.set()
+        thread.join()
+        stop.clear()
+        thread = None
+    results[int(code)] += 1
+    if code:
+        print("\n".join(line[:300] for line in output.getvalue().splitlines()
+                        if line.startswith(("E  ", "tests"))), flush=True)
+print(f"== {name} {load}: exit codes {dict(results)}, {time.perf_counter() - began:.0f} s")
