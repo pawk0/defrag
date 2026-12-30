@@ -329,7 +329,7 @@ def test_large_files_are_moved_in_pieces(work, map_disk):
     disk, _ = map_disk("--names")
     gap, length = disk.largest_gap()
     start, elsewhere = gap + 1000, gap + 10000
-    assert length > 20000
+    assert length > 100000
     for distance, accepted in [
         (100, False),
         (255, False),
@@ -346,10 +346,12 @@ def test_large_files_are_moved_in_pieces(work, map_disk):
 
     for own in path, fragmented:
         for offset in 0, 255, 256, 700, 1199:
-            assert move_on_both(disk, own, start)
-            assert move_on_both(disk, blocker, elsewhere + offset)
-            assert not move_on_both(disk, own, elsewhere), offset
-        assert move_on_both(disk, own, elsewhere + 1200)
+            elsewhere += 5000
+            assert move_on_both(disk, own, elsewhere)
+            assert move_on_both(disk, blocker, start + offset)
+            assert not move_on_both(disk, own, start), offset
+        elsewhere += 5000
+        assert move_on_both(disk, own, elsewhere)
     # Past the end of the volume
     assert not move_on_both(disk, path, disk.clusters - 1000)
 
