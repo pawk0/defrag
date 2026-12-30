@@ -1,6 +1,6 @@
 """The simulated volume: which clusters belong to which file, and moving them.
 
-Uses the same terms as gaps.py. An LCN is the number of a cluster on the volume, a VCN
+An LCN is the number of a cluster on the volume, a VCN
 the number of a cluster within a file, an extent is (vcn, lcn, cluster count) and a gap
 is (first cluster, cluster count).
 """

@@ -22,12 +22,16 @@ from collections import Counter
 from dataclasses import dataclass
 from pathlib import Path
 
-import gaps
+import volumes
 from simulator.disk import Disk, File
 from simulator.maps import write_map
+from simulator.sizes import format_size
 
 FSCTL_QUERY_FILE_LAYOUT = 0x00090277
 ERROR_INVALID_FUNCTION = 1
+ERROR_ACCESS_DENIED = 5
+ERROR_HANDLE_EOF = 38
+ERROR_INSUFFICIENT_BUFFER = 122
 LAYOUT_BUFFER_BYTES = 16 * 1024 * 1024
 LAYOUT_BUFFER_LIMIT = 1024 * 1024 * 1024
 
@@ -61,6 +65,10 @@ STREAM_IS_IMMOVABLE = 0x1
 STREAM_IS_PINNED = 0x2
 # STREAM_EXTENT_ENTRY: DWORD Flags, followed by a RETRIEVAL_POINTERS_BUFFER
 EXTENT_ENTRY = struct.Struct("<I4x")
+# RETRIEVAL_POINTERS_BUFFER header: DWORD ExtentCount, LARGE_INTEGER StartingVcn
+# followed by extents: LARGE_INTEGER NextVcn, Lcn
+EXTENTS_HEADER = struct.Struct("<I4xq")
+EXTENT = struct.Struct("<qq")
 
 # AttributeFlags has the same values as the attributes of a file.
 COMPRESSED_OR_SPARSE = stat.FILE_ATTRIBUTE_COMPRESSED | stat.FILE_ATTRIBUTE_SPARSE_FILE
@@ -81,6 +89,10 @@ WINDOWS_KEEPS_OPEN = {"pagefile.sys", "hiberfil.sys", "swapfile.sys"}
 EPOCH = 11_644_473_600  # seconds from 1601, where Windows starts to count, to 1970
 # An extension that few files have might really be part of a name, as in "John.Smith".
 COMMON_EXTENSION = 20
+
+
+class Failure(Exception):
+    """An error to report to the user without a traceback."""
 
 
 @dataclass
@@ -115,12 +127,12 @@ def read_layout(k32, volume):
     while True:
         request = LAYOUT_INPUT.pack(0, flags, 0, 0)
         data = (ctypes.c_char * len(request)).from_buffer_copy(request)
-        error, returned = gaps.device_control(
+        error, returned = volumes.device_control(
             k32, volume, FSCTL_QUERY_FILE_LAYOUT, data, out,
         )
-        if error == gaps.ERROR_HANDLE_EOF:
+        if error == ERROR_HANDLE_EOF:
             return
-        if error in (gaps.ERROR_MORE_DATA, gaps.ERROR_INSUFFICIENT_BUFFER) and (
+        if error in (volumes.ERROR_MORE_DATA, ERROR_INSUFFICIENT_BUFFER) and (
             size < LAYOUT_BUFFER_LIMIT
         ):
             size *= 2  # a single file can have a lot of extents
@@ -177,11 +189,9 @@ def parse_stream(buffer, start, fields):
     has_holes = False
     if extents_offset:
         offset = start + extents_offset + EXTENT_ENTRY.size
-        count, vcn = gaps.EXTENTS_HEADER.unpack_from(buffer, offset)
-        offset += gaps.EXTENTS_HEADER.size
-        for next_vcn, lcn in gaps.EXTENT.iter_unpack(
-            buffer[offset:offset + count * gaps.EXTENT.size]
-        ):
+        count, vcn = EXTENTS_HEADER.unpack_from(buffer, offset)
+        offset += EXTENTS_HEADER.size
+        for next_vcn, lcn in EXTENT.iter_unpack(buffer[offset:offset + count * EXTENT.size]):
             if lcn >= 0:
                 extents.append((vcn, lcn, next_vcn - vcn))
             else:
@@ -372,6 +382,13 @@ def intersect(left, right):
             j += 1
 
 
+def parse_drive(text):
+    match = re.fullmatch(r"([A-Za-z])(?::[\\/]?)?", text)
+    if not match:
+        raise argparse.ArgumentTypeError(f"not a drive letter: {text!r}")
+    return match.group(1).upper() + ":"
+
+
 def parse_args(argv):
     parser = argparse.ArgumentParser(
         description="Save a map of a Windows volume, for trying out defragmentation in "
@@ -379,7 +396,7 @@ def parse_args(argv):
                     "in the files. The volume is only read. Run from an elevated "
                     "(Administrator) prompt.",
     )
-    parser.add_argument("drive", type=gaps.parse_drive, help="drive to map, e.g. C:")
+    parser.add_argument("drive", type=parse_drive, help="drive to map, e.g. C:")
     parser.add_argument("file", type=Path, help="map to create, e.g. c.map.gz")
     parser.add_argument(
         "--names", action="store_true",
@@ -389,31 +406,38 @@ def parse_args(argv):
     return parser.parse_args(argv)
 
 
+def drive_failure(drive, exc):
+    message = f"cannot read {drive} {exc}"
+    if getattr(exc, "winerror", None) == ERROR_ACCESS_DENIED:
+        message += "\nRun this from an elevated (Administrator) prompt."
+    return Failure(message)
+
+
 def save_map(args):
     if args.file.exists():
-        raise gaps.Failure(f"{args.file} already exists")
+        raise Failure(f"{args.file} already exists")
     print("Reading where everything is, this can take a few minutes...", file=sys.stderr)
     try:
-        k32 = gaps.load_kernel32()
-        cluster_size = gaps.get_cluster_size(k32, args.drive)
-        with gaps.open_volume(k32, args.drive) as volume:
+        k32 = volumes.load_kernel32()
+        cluster_size = volumes.get_cluster_size(k32, args.drive)
+        with volumes.open_volume(k32, args.drive) as volume:
             entries = list(read_layout(k32, volume))
-            free, clusters = gaps.scan_volume(k32, volume)
+            free, clusters = volumes.scan_volume(k32, volume)
     except OSError as exc:
         if getattr(exc, "winerror", None) == ERROR_INVALID_FUNCTION:
-            raise gaps.Failure(f"{args.drive} cannot be mapped; it has to be NTFS, and "
-                               "Windows 8 or later") from exc
-        raise gaps.drive_failure(args.drive, exc) from exc
+            raise Failure(f"{args.drive} cannot be mapped; it has to be NTFS, and "
+                          "Windows 8 or later") from exc
+        raise drive_failure(args.drive, exc) from exc
 
     files = list_files(entries, args.names)
     disk, unknown = make_consistent(files, free, clusters, cluster_size)
     write_map(args.file, disk)
     fixed = sum(not file.movable for file in disk.files)
-    print(f"{args.file}: {gaps.format_size(clusters * cluster_size)}, "
+    print(f"{args.file}: {format_size(clusters * cluster_size)}, "
           f"{len(disk.files)} files and other items with clusters, of which {fixed} "
           "cannot be moved")
     if unknown:
-        print(f"{gaps.format_size(unknown * cluster_size)} changed in the meantime and "
+        print(f"{format_size(unknown * cluster_size)} changed in the meantime and "
               "are marked as unknown")
     print("The map contains file names." if args.names else
           "File names are replaced by numbers.")
@@ -426,7 +450,7 @@ def main(argv=None):
         return 1
     try:
         save_map(args)
-    except (gaps.Failure, OSError) as exc:
+    except (Failure, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
     except KeyboardInterrupt:

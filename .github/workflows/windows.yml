@@ -4,7 +4,7 @@ name: Windows
 # run when something relevant changed.
 on:
   push:
-    paths: ["gaps.py", "diskmap.py", "simulator/disk.py", "simulator/runs.py", "simulator/maps.py", "tests/**", "!tests/test_logic.py", "!tests/test_simulator.py", "pyproject.toml", "uv.lock", ".python-version", ".github/workflows/windows.yml"]
+    paths: ["volumes.py", "diskmap.py", "simulator/disk.py", "simulator/runs.py", "simulator/maps.py", "simulator/sizes.py", "tests/test_windows.py", "pyproject.toml", "uv.lock", ".python-version", ".github/workflows/windows.yml"]
   workflow_dispatch:
 
 permissions:
@@ -26,19 +26,19 @@ jobs:
         shell: pwsh
         run: |
           @"
-          create vdisk file="$env:RUNNER_TEMP\gaps.vhdx" maximum=4096 type=expandable
+          create vdisk file="$env:RUNNER_TEMP\test.vhdx" maximum=4096 type=expandable
           attach vdisk
           create partition primary
-          format fs=ntfs quick label=GAPSTEST
+          format fs=ntfs quick label=DEFRAGTEST
           assign letter=T
           "@ | Set-Content -Encoding ascii "$env:RUNNER_TEMP\disk.txt"
           diskpart /s "$env:RUNNER_TEMP\disk.txt"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
-      - name: Move files on the virtual disk
+      - name: Map the virtual disk and move files on it
         run: uv run --locked --group test pytest -v tests/test_windows.py
         env:
-          GAPS_TEST_DRIVE: "T:"
+          DEFRAG_TEST_DRIVE: "T:"
 
       - name: Check the virtual disk for errors
         if: ${{ !cancelled() }}
@@ -50,8 +50,6 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: astral-sh/setup-uv@v7
-      - name: List gaps on the system drive (read only)
-        run: "uv run gaps.py C: --top 5"
       # A real disk in use, with about a million files
       - name: Map the system drive (read only)
         run: "uv run diskmap.py C: c.map.gz"
