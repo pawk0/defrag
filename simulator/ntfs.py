@@ -7,6 +7,7 @@ it later. That is why it can cut up a large gap although there are smaller ones 
 """
 
 from collections import Counter
+from contextlib import suppress
 
 from simulator.records import MFT
 from simulator.runs import Gaps
@@ -27,12 +28,11 @@ class Ntfs:
 
     def __init__(self, disk):
         self.disk = disk
-        self._whole_zone = 0, 0  # tiny disks can be without an MFT
-        for file in disk.files:
-            if file.path == MFT:
-                start = sum(file.extents[-1][1:])
-                size = min(disk.clusters // ZONE_SHARE, LARGEST_ZONE // disk.cluster_size)
-                self._whole_zone = start, min(start + size, disk.clusters)
+        self._whole_zone = 0, 0
+        with suppress(KeyError):  # tiny disks can be without an MFT
+            start = sum(disk.file(MFT).extents[-1][1:])
+            size = min(disk.clusters // ZONE_SHARE, LARGEST_ZONE // disk.cluster_size)
+            self._whole_zone = start, min(start + size, disk.clusters)
         self.restart()
 
     def restart(self):
