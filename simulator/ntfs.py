@@ -12,7 +12,8 @@ from contextlib import suppress
 from simulator.records import MFT
 from simulator.runs import Gaps
 
-# When a volume is mounted, NTFS gets to know the longest gaps of each page of the bitmap.
+# When a volume is mounted, NTFS gets to know the longest gaps of each page of the bitmap, and
+# again when it has used all of those.
 KNOWN_PER_PAGE = 64
 PAGE = 4096 * 8  # clusters
 # It keeps files out of the space behind the MFT, until there is hardly any other.
@@ -39,7 +40,11 @@ class Ntfs:
         """Mount the volume again, as when Windows starts."""
         self._zone = self._whole_zone
         start, end = self._zone
-        gaps = self._gaps_between(0, start) + self._gaps_between(end, self.disk.clusters)
+        self._get_to_know(self._gaps_between(0, start)
+                          + self._gaps_between(end, self.disk.clusters))
+
+    def _get_to_know(self, gaps):
+        """Forget the known gaps, and remember the longest ones of these instead."""
         in_page = Counter()
         known = []
         for lcn, count in sorted(gaps, key=lambda gap: -gap[1]):
@@ -86,20 +91,25 @@ class Ntfs:
             if gap and gap[0] == end < self._zone[1]:
                 piece = min(count, gap[1], self._zone[1] - end)
                 self.disk.append(file, end, piece)
+                self._forget(end, piece)
                 count -= piece
         while count:
             lcn, space = self._find_gap(file, count)
             piece = min(count, space)
             self.disk.append(file, lcn, piece)
-            gap = self._known.last_until(lcn)
-            assert gap
+            self._forget(lcn, piece)
+            count -= piece
+
+    def _forget(self, lcn, count):
+        """Note that clusters are no longer free. They can be ones that were not known."""
+        end = lcn + count
+        while (gap := self._known.last_until(end - 1)) and sum(gap) > lcn:
             start, length = gap
             self._known.remove(start)
+            if start + length > end:
+                self._known.add(end, start + length - end)
             if lcn > start:
                 self._known.add(start, lcn - start)
-            if start + length > lcn + piece:
-                self._known.add(lcn + piece, start + length - lcn - piece)
-            count -= piece
 
     def _find_gap(self, file, count):
         """Return (first cluster, cluster count) of where to continue a file."""
@@ -125,4 +135,4 @@ class Ntfs:
         middle = (start + end) // 2
         gaps = self._gaps_between(middle, end) if self._zone == self._whole_zone else []
         self._zone = start, middle
-        self._known = Gaps(gaps or self.disk.gaps())
+        self._get_to_know(gaps or self.disk.gaps())

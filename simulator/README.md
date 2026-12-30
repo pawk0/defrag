@@ -63,10 +63,11 @@ Clusters are numbered from 0. An algorithm can use:
 | `file.movable`, `file.fixed` | whether it can be moved, and if not, why |
 | `file.modified`, `file.accessed` | seconds since 1970 |
 
-The searches return `None` if there is nothing. `disk.move` raises `MoveError` where
-Windows would refuse, and may have moved a part of the file by then (see below). As a move
-can also use up clusters, look for a gap right before each one instead of planning them all
-in advance. `algorithms/_layout.py` puts files in any order you give it, which
+The searches return `None` if there is nothing. `disk.move` raises `MoveError`, from
+`simulator.disk`, where Windows would refuse, and may have moved a part of the file by then
+(see below). As a move can also use up clusters, look for a gap right before each one instead
+of planning them all in advance. With a file in many pieces, these can even be clusters where
+the rest of it should have gone, so be prepared for a `MoveError` there. `algorithms/_layout.py` puts files in any order you give it, which
 is enough for algorithms that only differ in the order.
 
 `check` and `bench` report an algorithm as failed if it
@@ -114,7 +115,9 @@ With a million files, `bench` needs a few minutes.
 
 The map contains where each file is, when it was last modified and accessed, and whether
 it can be moved, but nothing of what is in it. File and folder names are replaced by
-numbers in the same alphabetical order. Extensions that at least 20 files share are kept.
+numbers in the same alphabetical order. Extensions that at least 20 files share are kept. For
+files of more than 16 clusters, the map also has how much space the names and small streams take
+in the MFT, which tells roughly how long the names are.
 `--names` includes the real names; think twice before putting such a map in a public
 repository. `maps.py` describes the format.
 
@@ -131,13 +134,16 @@ the outcome. Three things are easy to miss:
 - Windows keeps some of the free space for itself: 4 MiB on a new volume, and 17 MiB on a
   system drive in use. A map contains how much it was. If nothing else is free, Windows
   refuses all moves, and with less than 1 MiB more, a piece can only be as large as that.
-- NTFS needs space to note where the pieces of a file are. From about 230 pieces on, a file
-  needs further records in the MFT, one for every 100 to 300 pieces, and with thousands of
-  pieces a list of those records, which has clusters of its own. This is an additional file
-  with the name `...::$ATTRIBUTE_LIST`, which can be moved. When the MFT is full it grows by
-  256 KiB, into free space that an algorithm may have had other plans for, and it cannot be
-  moved. If there is no space for that, Windows refuses the move. None of this is given back
-  when the file is in one piece again.
+- NTFS needs space to note where the pieces of a file are. From about 230 pieces on, or fewer
+  if the file has a long name, several names or further streams, a file needs further records in
+  the MFT, one for every 100 to 300 pieces, and with thousands of pieces a list of those
+  records, which has clusters of its own. This is an additional file with the name
+  `...::$ATTRIBUTE_LIST`, which can be moved. When the MFT is full it grows by 256 KiB, into
+  free space that an algorithm may have had other plans for, and it cannot be moved. If there is
+  no space for the MFT or the list, Windows refuses the move, but if only the list does not fit,
+  the MFT has grown by then. None of this is given back when the file is in one piece again. Even
+  moving a file to a single place can need more records, as its pieces are moved one after the
+  other.
 
 Where Windows allows more under special conditions, the simulator is stricter:
 
@@ -146,9 +152,10 @@ Where Windows allows more under special conditions, the simulator is stricter:
 - Clusters past the end of a file cannot be moved. Windows leaves them out.
 
 How many pieces fit in a record depends on how far apart they are. The simulator counts this
-like NTFS does, but it has to guess how the records are filled at the start. It puts the
-clusters that NTFS takes where they would go if the volume had just been mounted, which is
-also only a guess.
+like NTFS does. In 14,000 recorded moves on Windows Server 2025, it divided the pieces among
+records in the same way after each one. But it has to guess how the records are filled at the
+start. It puts the clusters that NTFS takes where they would go if the volume had just been
+mounted, which is also only a guess.
 
 Not simulated: other programs that use the disk in the meantime, so a real tool also has
 to expect that a gap is gone by the time it wants to use it. Files that are so small that
@@ -161,13 +168,14 @@ clusters like Windows Server 2025 does:
 
 - NTFS only knows some of the gaps, and puts a file into the smallest one of them that is
   large enough. When a volume is mounted these are the 64 longest gaps in each 128 MiB. Space
-  that is freed later is mostly not used until the known gaps have run out.
+  that is freed later is mostly not used until the known gaps have run out. Then NTFS looks for
+  the 64 longest ones again.
 - A program that writes a file in small steps gets clusters for each step separately, so the
   file ends up in many pieces if there are small gaps.
 - The space behind the `$MFT`, up to 200 MiB, is kept free until there is hardly any other.
 
-These are the averages for 8 disks of 512 MiB each (7 for `full`), and for the same
-operations on a real volume. The largest gap does not include the space behind the `$MFT`.
+These are the averages for 8 disks of 512 MiB each, and for the same operations on a real
+volume. The largest gap does not include the space behind the `$MFT`.
 
 | | | fragmented | extra pieces | gaps | largest gap (clusters) |
 |---|---|---|---|---|---|
@@ -177,8 +185,8 @@ operations on a real volume. The largest gap does not include the space behind t
 | | Windows | 144 | 1588 | 434 | 1379 |
 | `media` | simulator | 10 | 185 | 48 | 596 |
 | | Windows | 11 | 173 | 47 | 1887 |
-| `full` | simulator | 78 | 923 | 89 | 22 |
-| | Windows | 78 | 1010 | 96 | 950 |
+| `full` | simulator | 84 | 899 | 67 | 13 |
+| | Windows | 80 | 989 | 84 | 239 |
 
 On a single disk, the number of gaps can be off by 40%. On a volume that is almost full,
 Windows leaves larger gaps than the simulator. What programs do is still made up. In

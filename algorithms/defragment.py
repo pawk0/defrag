@@ -4,6 +4,8 @@ Files that fit in no gap are left alone, and the free space is not tidied up. Th
 the least data.
 """
 
+from simulator.disk import MoveError
+
 
 def run(disk):
     waiting = sorted(
@@ -15,10 +17,16 @@ def run(disk):
         left_over = []
         for file in waiting:
             gap = disk.best_gap(file.clusters)
-            if gap and file.clusters <= disk.available:
-                disk.move(file, gap[0])
-            else:
+            if not gap or file.clusters > disk.available:
                 left_over.append(file)
+                continue
+            free = disk.free
+            try:
+                disk.move(file, gap[0])
+            except MoveError:
+                if disk.free == free:
+                    raise
+                left_over.append(file)  # NTFS has taken clusters where the rest should have gone
         if len(left_over) == len(waiting):
             return
         # The files that were moved left new gaps behind.

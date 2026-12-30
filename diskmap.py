@@ -25,7 +25,13 @@ from pathlib import Path
 import volumes
 from simulator.disk import Disk, File
 from simulator.maps import write_map
-from simulator.records import RESERVED_RECORDS
+from simulator.records import (
+    RESERVED_RECORDS,
+    entry_size,
+    extents_attribute_size,
+    name_size,
+    resident_size,
+)
 from simulator.sizes import format_size
 
 FSCTL_QUERY_FILE_LAYOUT = 0x00090277
@@ -74,6 +80,8 @@ EXTENT = struct.Struct("<qq")
 # AttributeFlags has the same values as the attributes of a file.
 COMPRESSED_OR_SPARSE = stat.FILE_ATTRIBUTE_COMPRESSED | stat.FILE_ATTRIBUTE_SPARSE_FILE
 # AttributeTypeCode
+ATTRIBUTE_LIST = 0x20
+FILE_NAME = 0x30
 DATA = 0x80
 INDEX_ALLOCATION = 0xA0
 BITMAP = 0xB0
@@ -92,6 +100,8 @@ WINDOWS_KEEPS_OPEN = {"pagefile.sys", "hiberfil.sys", "swapfile.sys"}
 EPOCH = 11_644_473_600  # seconds from 1601, where Windows starts to count, to 1970
 # An extension that few files have might really be part of a name, as in "John.Smith".
 COMMON_EXTENSION = 20
+# A file with this many clusters or fewer hardly ever needs a further record for its extents.
+FEW_CLUSTERS = 16
 
 
 class Failure(Exception):
@@ -106,6 +116,7 @@ class Stream:
     attribute_flags: int
     extents: list  # [(vcn, lcn, count), ...] without holes
     has_holes: bool
+    size: int  # bytes
 
 
 @dataclass
@@ -187,7 +198,7 @@ def parse_layout(buffer):
 
 
 def parse_stream(buffer, start, fields):
-    _, _, flags, extents_offset, _, _, _, kind, attribute_flags, length = fields
+    _, _, flags, extents_offset, _, size, _, kind, attribute_flags, length = fields
     extents = []
     has_holes = False
     if extents_offset:
@@ -201,7 +212,7 @@ def parse_stream(buffer, start, fields):
                 has_holes = True
             vcn = next_vcn
     return Stream(read_text(buffer, start + STREAM_ENTRY.size, length), kind, flags,
-                  attribute_flags, extents, has_holes)
+                  attribute_flags, extents, has_holes, size)
 
 
 def read_text(buffer, offset, length):
@@ -280,6 +291,12 @@ class Paths:
         return path
 
 
+def split_identifier(identifier):
+    """Return (name, type) of a stream, from ":name:$DATA" for example."""
+    _, name, kind = (identifier + "::").split(":")[:3]
+    return name, kind
+
+
 def stream_path(path, stream, number, keep_names):
     """Return the path of a stream, as in simulator.disk.File."""
     # Windows leaves the identifier empty for these two.
@@ -287,10 +304,30 @@ def stream_path(path, stream, number, keep_names):
         return path
     if stream.type == INDEX_ALLOCATION and stream.identifier in ("", ":$I30:$INDEX_ALLOCATION"):
         return f"{path}\\"
-    _, name, kind = (stream.identifier + "::").split(":")[:3]
+    name, kind = split_identifier(stream.identifier)
     if name and not keep_names and name[0] != "$" and name != "WofCompressedData":
         name = str(number)
     return f"{path}:{name}" if kind == "$DATA" else f"{path}:{name}:{kind}"
+
+
+def what_else(entry):
+    """Return File.others: what is in the first record besides the streams with clusters.
+
+    The size agrees with that of the real records of all but a few files on a system drive.
+    """
+    names = [len(name) for _, name, _ in entry.names]
+    in_record = sum(map(name_size, names))
+    in_list = entry_size() * len(names)
+    for stream in entry.streams:
+        if stream.extents or stream.type in (FILE_NAME, ATTRIBUTE_LIST):
+            continue
+        name = len(split_identifier(stream.identifier)[0])
+        # A stream that consists of holes has the header of one with clusters, and 8 bytes more
+        # as it is compressed or sparse.
+        in_record += (extents_attribute_size(8, name) + 8 if stream.has_holes
+                      else resident_size(stream.size, name))
+        in_list += entry_size(name)
+    return in_record, in_list
 
 
 def why_fixed(paths, record, stream):
@@ -316,14 +353,19 @@ def why_fixed(paths, record, stream):
 def list_files(entries, keep_names):
     """Return a File for each stream that has clusters."""
     paths = Paths(entries, keep_names)
-    return [
-        File(stream_path(paths.path(entry.record), stream, number, keep_names),
-             stream.extents, why_fixed(paths, entry.record, stream),
-             entry.modified, entry.accessed)
-        for entry in entries
-        for number, stream in enumerate(entry.streams, 1)
-        if stream.extents
-    ]
+    files = []
+    for entry in entries:
+        # Leave this out for files that cannot get into so many pieces that it matters.
+        clusters = sum(count for stream in entry.streams for _, _, count in stream.extents)
+        others = what_else(entry) if clusters > FEW_CLUSTERS else None
+        files += [
+            File(stream_path(paths.path(entry.record), stream, number, keep_names),
+                 stream.extents, why_fixed(paths, entry.record, stream),
+                 entry.modified, entry.accessed, others)
+            for number, stream in enumerate(entry.streams, 1)
+            if stream.extents
+        ]
+    return files
 
 
 def count_free_records(bitmap, count):

@@ -6,6 +6,7 @@ is (first cluster, cluster count).
 """
 
 from bisect import bisect_left, bisect_right
+from contextlib import suppress
 from itertools import pairwise
 from operator import itemgetter
 
@@ -21,7 +22,6 @@ MOST_WAITS = 10  # how often it waits in one move for clusters that this move ha
 # reserved and 16 MB did. It was more on a system drive in use.
 RESERVED_BYTES = 2 ** 22
 SMALLEST_WITH_RESERVE = 15 * 2 ** 20
-MOST_RECORDS = 10  # more than a single move can need; it adds up to two extents
 
 
 class MoveError(Exception):
@@ -51,9 +51,10 @@ class File:
     Algorithms can read all of this but must not change it; only Disk.move does.
     """
 
-    __slots__ = ("accessed", "clusters", "extents", "fixed", "modified", "path", "records")
+    __slots__ = ("accessed", "clusters", "extents", "fixed", "modified", "others", "path",
+                 "records")
 
-    def __init__(self, path, extents, fixed=None, modified=0, accessed=0):
+    def __init__(self, path, extents, fixed=None, modified=0, accessed=0, others=None):
         self.path = path  # ends with a backslash if this is the index of a folder
         # In file order. Compressed and sparse files have holes, seen as skipped VCNs.
         self.extents = merge_extents(extents)
@@ -64,6 +65,9 @@ class File:
         # The VCNs from which on the extents are in another record of the MFT, see
         # records.py. Empty if they are all in the first one, None if Disk has to guess.
         self.records = None
+        # (bytes, bytes in the list) of what else is in that first one, see records.Records.
+        # The same for all streams of a file. None if it is just one name, the one in the path.
+        self.others = others
 
     def __repr__(self):
         return f"<File {self.path} {self.extents}>"
@@ -111,9 +115,10 @@ class Disk:
         self.record_size = record_size  # bytes, of the records in the MFT
         self._free_records = free_records  # how many can be used before the MFT has to grow
         self._taken = []  # arguments for on_take, until on_move has been called
-        # No file with this many extents or fewer needs a further record.
-        self._few = records.room_for_extents(record_size, 255) // records.LONGEST_RUN
+        self._capacity = records.capacity(record_size)
+        self._most_others = records.usual_others(255)[0]  # with the longest possible name
         self._files = {}
+        self._named_streams = {}  # {path of a file: [its streams that have a name]}
         extents = []
         for file in files:
             if file.path in self._files:
@@ -121,6 +126,7 @@ class Disk:
             if not file.extents:
                 raise DiskError(f"{file.path} has no clusters")
             self._files[file.path] = file
+            self._remember_stream(file)
             extents += [(lcn, count, vcn, file) for vcn, lcn, count in file.extents]
         extents.sort(key=itemgetter(0))
 
@@ -148,7 +154,8 @@ class Disk:
         """Return an independent copy, without on_move."""
         files = []
         for file in self.files:
-            files.append(File(file.path, file.extents, file.fixed, file.modified, file.accessed))
+            files.append(File(file.path, file.extents, file.fixed, file.modified, file.accessed,
+                              file.others))
             files[-1].records = None if file.records is None else file.records[:]
         return Disk(self.clusters, files, self.cluster_size, self.reserved, self.record_size,
                     self._free_records)
@@ -167,8 +174,11 @@ class Disk:
             return None
         if self._free_records is None:
             # Files that have no clusters are not known here, so this can be too many.
+            for file in self.files:
+                if not self._is_small(file):
+                    self._settle_records(file)
             used = len({records.owner_path(path) for path in self._files})
-            used += sum(len(self._records(file)) for file in self.files)
+            used += sum(len(file.records or []) for file in self.files)
             size = self._files[MFT].clusters * self.cluster_size // self.record_size
             self._free_records = max(size - records.RESERVED_RECORDS - used, 0)
         return self._free_records
@@ -242,13 +252,13 @@ class Disk:
         if vcn < 0 or count < 1 or vcn + count > file.clusters:
             raise MoveError(f"{file.path} has {file.clusters} clusters, so {count} from "
                             f"number {vcn} on cannot be moved")
-        file.records = self._records(file)
+        if not (small := self._is_small(file)):
+            self._settle_records(file)
         problem = None
         if (self.is_free(lcn, count) and min(count, self._piece) <= self.available
-                and self._records_to_spare()):
+                and (small or self._fits_in_records(file, vcn, vcn + count))):
             # The pieces do the same.
             sources = self._move_at_once(file, lcn, vcn, count)
-            self._note_extents(file, vcn, vcn + count)
         else:
             sources, problem = self._move_in_pieces(file, lcn, vcn, count)
         if sources and self.on_move:
@@ -293,10 +303,10 @@ class Disk:
                     return sources, "they overlap those of the file by too much"
                 freed.clear()
             source, = self._move_at_once(file, target, start, size)
-            if not self._note_extents(file, start, start + size):
+            if missing := self._note_extents(file, (start, start + size), source):
                 self._move_at_once(file, source[0], start, size)
-                return sources, (f"the MFT is full, Windows keeps {self.reserved} clusters free "
-                                 f"and there are only {self.free}")
+                return sources, (f"{missing}, Windows keeps {self.reserved} clusters free and "
+                                 f"there are only {self.free}")
             sources.append(source)
             if freed and sum(freed[-1]) == source[0]:
                 freed[-1] = freed[-1][0], freed[-1][1] + size
@@ -373,92 +383,132 @@ class Disk:
 
     # What NTFS needs for itself, see records.py
 
-    def _records(self, file):
-        """Return where the further records of a file begin, if necessary as a guess."""
-        if file.records is not None:
-            return file.records
-        if len(file.extents) <= self._few:
-            return []
-        name = len(records.owner_path(file.path).rpartition("\\")[2])
-        return records.pack(file.extents, records.room_for_extents(self.record_size, name),
-                            records.room_for_extents(self.record_size))
+    def _remember_stream(self, file):
+        if ":" in file.path and not file.path.endswith(records.LIST):
+            self._named_streams.setdefault(records.owner_path(file.path), []).append(file)
+
+    def _streams(self, file):
+        """Return everything with clusters that shares its first record with a file."""
+        if file.path.endswith(records.LIST):
+            return [file]  # Its own extents are not worth simulating.
+        owner = records.owner_path(file.path)
+        both = self._files.get(owner), self._files.get(f"{owner}\\")
+        return [own for own in both if own] + self._named_streams.get(owner, [])
+
+    def _is_small(self, file):
+        """Will a move certainly leave all extents of a file in its first record?
+
+        This is only here because it is quick, and true for almost all files.
+        """
+        if file.records:
+            return False
+        owner, colon, name = file.path.removesuffix("\\").partition(":")
+        streams = self._named_streams.get(owner)
+        if colon:
+            if streams != [file] or owner in self._files or f"{owner}\\" in self._files:
+                return False
+        elif streams:
+            return False
+        others = self._most_others if file.others is None else file.others[0]
+        # It could have a list from earlier on, and a move adds up to two extents.
+        most = (len(file.extents) + 2) * records.LONGEST_RUN + 1
+        return (others + records.extents_attribute_size(most, max(len(name), len(records.INDEX)))
+                + records.extents_attribute_size(1) <= self._capacity)
+
+    def _look_up_records(self, file):
+        """Return the records.Records of a file, as if new extents were still in the first one."""
+        owner = records.owner_path(file.path)
+        others = file.others or records.usual_others(len(owner.rpartition("\\")[2]))
+        streams = {own.path: (own.extents, (own.records or [])[:]) for own in self._streams(file)}
+        return records.Records(self.record_size, others, streams,
+                               f"{owner}{records.LIST}" in self._files)
+
+    def _settle_records(self, file):
+        """Guess where the further records of a file begin, unless that is known."""
+        streams = self._streams(file)
+        if any(own.records is None for own in streams):
+            now = self._look_up_records(file)
+            now.make_room(list_stays=True)
+            for own in streams:
+                own.records = now.starts[own.path]
+
+    def _fits_in_records(self, file, start, end):
+        """Is there space in the records for whatever a move between two VCNs leads to?"""
+        # In between there can be two more extents, and the one after them can need more bytes.
+        most = 3 * records.LONGEST_RUN
+        if not file.records:
+            now = self._look_up_records(file)
+            return now.contents[file.path] + most <= now.room_in_first(file.path)
+        room = records.room_for_extents(self.record_size, len(records.stream_name(file.path)))
+        first = bisect_right(file.records, start) - 1
+        last = bisect_right(file.records, end)
+        return all(
+            records.extents_size(records.extents_in_record(file.extents, file.records, i)) + most
+            <= room for i in range(first, last)
+        )
 
     @property
     def _mft_step(self):
         """By how many clusters the MFT grows."""
         return -(-records.RECORDS_AT_ONCE * self.record_size // self.cluster_size)
 
-    def _records_to_spare(self):
-        """Is there space for the records that any single move could need?"""
-        return (self.available > self._piece + self._mft_step or self.free_records is None
-                or self.free_records >= MOST_RECORDS)
+    def _note_extents(self, file, changed, source):
+        """Add records for a file whose extents have changed around some VCNs.
 
-    def _note_extents(self, file, start, end):
-        """Add records for a file whose extents have changed between two VCNs.
-
-        Returns False, without having done anything, if there is no space for that.
+        source is (first cluster, count) of what this has freed. Returns what there is no
+        space for, or None. The records are as before then, but the MFT may have grown.
         """
-        if len(file.extents) <= self._few:
-            return True
-        path = records.owner_path(file.path)
-        name = len(path.rpartition("\\")[2])
-        starts = file.records[:]
-        if not starts:
-            room = records.room_for_extents(self.record_size, name)
-            if records.extents_size(file.extents) <= room:
-                return True
-            starts.append(0)
-        room = records.room_for_extents(self.record_size)
-        # In between there is only one extent now, so only these can have become too full.
-        for vcn in start, end:
-            i = bisect_right(starts, vcn) - 1
-            while middle := records.split(self._extents_in_record(file, starts, i), room):
-                i += 1
-                starts.insert(i, middle)
-        added = len(starts) - len(file.records)
-        if not added:
-            return True
-
-        if self.free_records is not None:
-            free = self.free_records - added
-            if free < 0:
-                if self._mft_step > self.available:
-                    return False
-                free += self._mft_step * self.cluster_size // self.record_size
-                self._take_for_ntfs(MFT, self._mft_step)
-            self._free_records = free
-        file.records = starts
-        path += records.LIST
-        if path in self._files or not records.list_fits(self.record_size, name, len(starts)):
-            count = -(-records.list_bytes(len(starts)) // self.cluster_size)
+        if self._is_small(file):
+            return None
+        now = self._look_up_records(file)
+        before = now.further
+        now.split_full(file.path, changed)
+        now.make_room()
+        added = now.further - before
+        if file.records and not added:  # so the first record is the same as before
+            file.records = now.starts[file.path]
+            return None
+        path = records.owner_path(file.path) + records.LIST
+        for_mft = for_list = 0
+        free_records = self.free_records
+        if free_records is not None and added > free_records:
+            for_mft = self._mft_step
+        if now.list_has_clusters:
+            for_list = -(-now.list_bytes // self.cluster_size)
             if path in self._files:
-                count -= self._files[path].clusters
-            self._take_for_ntfs(path, count, file.modified, file.accessed)
-        return True
+                for_list = max(for_list - self._files[path].clusters, 0)
 
-    @staticmethod
-    def _extents_in_record(file, starts, number):
-        """Return the extents, or parts of them, that are in one of the further records."""
-        extents = file.extents
-        start, end = [*starts[number:number + 2], extents[-1][0] + extents[-1][2]][:2]
-        first = bisect_left(extents, (start + 1,)) - 1
-        last = bisect_left(extents, (end,))
-        return [
-            (max(vcn, start), lcn + max(start - vcn, 0),
-             min(vcn + count, end) - max(vcn, start))
-            for vcn, lcn, count in extents[max(first, 0):last]
-        ]
+        if for_mft > self.available:
+            return "the MFT is full"
+        fits = for_mft + for_list <= self.available
+        # Windows only notices that there is no space for the list after the MFT has grown.
+        if for_mft and (fits or for_mft <= self.free - source[1]):
+            self._take_for_ntfs(MFT, for_mft, source)
+            free_records = (free_records or 0) + for_mft * self.cluster_size // self.record_size
+            self._free_records = free_records
+        if not fits:
+            return "the list of its records needs space"
+        if for_list:
+            self._take_for_ntfs(path, for_list, source, file.modified, file.accessed)
+        if free_records is not None:
+            self._free_records = free_records - added
+        for own in self._streams(file):
+            own.records = now.starts[own.path]
+        return None
 
-    def _take_for_ntfs(self, path, count, modified=0, accessed=0):
+    def _take_for_ntfs(self, path, count, source, modified=0, accessed=0):
         """Make one of the files of NTFS larger, or create it."""
-        count = min(count, self.free)
-        if count < 1:
-            return
         file = self._files.get(path) or self.create(path, modified, accessed)
         old = file.clusters
         # NTFS knows the gaps since the volume was mounted. That was not simulated, so this
-        # takes them as if it had been just now.
+        # takes them as if it had been just now. What this move has freed cannot be used yet,
+        # but a tiny disk might have nothing else.
+        waiting = count <= self.free - source[1]
+        if waiting:
+            self._take(*source)
         Ntfs(self).place(file, count)
+        if waiting:
+            self._release(*source)
         for vcn, lcn, length in file.extents:
             skip = max(old - vcn, 0)
             if skip < length:
@@ -472,6 +522,7 @@ class Disk:
         if path in self._files:
             raise DiskError(f"there is already a file called {path}")
         file = self._files[path] = File(path, [], None, modified, accessed)
+        self._remember_stream(file)
         return file
 
     def append(self, file, lcn, count):
@@ -499,6 +550,8 @@ class Disk:
 
     def delete(self, file):
         del self._files[file.path]
+        with suppress(KeyError, ValueError):
+            self._named_streams[records.owner_path(file.path)].remove(file)
         for _, lcn, count in file.extents:
             self._used.remove(lcn)
             del self._owners[lcn]

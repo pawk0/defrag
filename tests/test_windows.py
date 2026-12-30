@@ -8,11 +8,15 @@ locations are checked with fsutil rather than with diskmap.py itself.
 import ctypes
 import hashlib
 import os
+import random
 import re
+import shutil
 import subprocess
 import sys
+import time
 from contextlib import suppress
 from ctypes import wintypes
+from itertools import islice
 from pathlib import Path
 
 import pytest
@@ -23,7 +27,7 @@ from simulator.disk import MoveError, merge_extents
 from simulator.generate import PROFILES, use
 from simulator.maps import read_map
 from simulator.ntfs import Ntfs
-from simulator.records import LIST
+from simulator.records import LIST, MFT, extents_in_record, extents_size
 
 if sys.platform == "win32":
     import msvcrt
@@ -69,6 +73,35 @@ def windows_move(path, lcn, vcn, count):
         error, _ = volumes.device_control(k32, volume, FSCTL_MOVE_FILE, data)
         if error:
             raise ctypes.WinError(error)
+
+
+def create_files(folder, numbers):
+    """Create empty files, which only need records in the MFT."""
+    for number in numbers:
+        try:
+            (folder / f"{number}").touch()
+        except OSError:  # happened once in thousands of times, perhaps as the MFT was growing
+            time.sleep(0.2)
+            (folder / f"{number}").touch()
+
+
+def patient_move(path, lcn, vcn, count):
+    """Move part of a file to clusters that may have belonged to another one until just now.
+
+    Windows can refuse those for a moment, although they are free in the bitmap.
+    """
+    for _ in range(10):
+        with suppress(PermissionError):
+            return windows_move(path, lcn, vcn, count)
+        time.sleep(0.2)
+    return windows_move(path, lcn, vcn, count)
+
+
+def remount():
+    """Mount the test drive again, so that nothing is waiting to be freed any more."""
+    run("fsutil", "volume", "flush", DRIVE)
+    result = run("fsutil", "volume", "dismount", DRIVE)
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 def sha256(path):
@@ -150,6 +183,23 @@ class Workspace:
         self.hashes[path] = hashlib.sha256(data).hexdigest()
         assert len(fsutil_extents(path)) > 1, "file is not fragmented"
         return path
+
+    def spare_records(self, count=400):
+        """Make sure that the MFT has free records, so that it does not grow during moves.
+
+        NTFS often puts it right where the next move should go.
+        """
+        folder = self.dir / "spare"
+        folder.mkdir()
+        create_files(folder, range(count))
+        shutil.rmtree(folder)
+
+    def remove(self, path):
+        """Check and delete a file, so that its tiny gaps are not left for the next test."""
+        assert sha256(path) == self.hashes.pop(path)
+        path.unlink()
+        run("fsutil", "volume", "flush", DRIVE)
+        time.sleep(1)  # see patient_move
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -294,6 +344,8 @@ def test_windows_moves_files_like_the_simulator(work, map_disk, name):
     after, _ = map_disk("--names")
     assert {file.path: file.extents for file in after.files if file.path.startswith(own)} == {
         file.path: file.extents for file in disk.files if file.path.startswith(own)}
+    assert after.free_records == disk.free_records
+    assert after.file(MFT).extents == disk.file(MFT).extents
 
 
 def test_windows_refuses_the_same_moves_as_the_simulator(work, map_disk):
@@ -371,6 +423,13 @@ def test_large_files_are_moved_in_pieces(work, map_disk):
         assert merge_extents(fsutil_extents(path))[0] == (
             0, start - distance, pytest.approx(moved, abs=256)), distance
 
+    for distance, accepted in (512, True), (1000, True), (-1000, False):
+        assert move_on_both(disk, path, elsewhere)  # after the last one, only a part may be there
+        assert move_on_both(disk, path, start)
+        for vcn, count in (300, 40), (900, 500), (2000, 1):
+            assert move_on_both(disk, path, elsewhere + 50000 + vcn, vcn, count)
+        assert move_on_both(disk, path, start - distance) == accepted, distance
+
     for own in path, fragmented:
         for offset in 0, 255, 256, 700, 1199:
             elsewhere += 5000
@@ -426,29 +485,39 @@ def split_up(disk, path, start):
     return moves, taken
 
 
-def test_list_of_a_file_in_many_pieces(work, map_disk):
-    path = work.write("a.bin", 7000)
+@pytest.mark.parametrize("name_length", [5, 150])
+def test_list_of_a_file_in_many_pieces(work, map_disk, name_length):
+    work.spare_records()
+    path = work.write("a" * name_length, 7000)
     own = path_in_map(path) + LIST
     disk, _ = map_disk("--names")
+    hidden, _ = map_disk()
+    extents = disk.file(path_in_map(path)).extents[:]
     start, length = disk.largest_gap()
     start += length // 2  # far from where Windows will put the list
     moves, taken = split_up(disk, path, start)
     (when,) = [count for name, count in taken if name == own]
+    # A map without names knows how long they are.
+    file, = [file for file in hidden.files if file.extents == extents]
+    without_name = []
+    hidden.on_take = lambda file, *_: without_name.append((file.path[-len(LIST):], vcn // 2 + 1))
+    for _, lcn, vcn, count in moves:
+        hidden.move(file, lcn, vcn, count)
+    assert (LIST, when) in without_name
 
-    # The simulator only knows roughly how Windows fills its records.
-    early, late = int(when * 0.95), int(when * 1.05)
+    early, late = when - 10, when + 10
     for move in moves[:early]:
-        windows_move(*move)
+        patient_move(*move)
     assert own not in {file.path for file in map_disk("--names")[0].files}
     for move in moves[early:late]:
-        windows_move(*move)
+        patient_move(*move)
     assert map_disk("--names")[0].file(own).clusters == 1
     for move in moves[late:]:
-        windows_move(*move)
+        patient_move(*move)
     after, _ = map_disk("--names")
     assert after.file(path_in_map(path)).extents == disk.file(path_in_map(path)).extents
     assert after.file(own).clusters == disk.file(own).clusters
-    assert after.free_records == pytest.approx(disk.free_records, abs=8)
+    assert after.free_records == pytest.approx(disk.free_records, abs=1)
     assert disk.free == pytest.approx(after.free, abs=2)
 
     # It can be moved, and stays when the file is in one piece.
@@ -460,6 +529,89 @@ def test_list_of_a_file_in_many_pieces(work, map_disk):
     after, _ = map_disk("--names")
     assert after.file(own).extents == disk.file(own).extents == [(0, start + 20000, 1)]
     assert after.free_records == disk.free_records
+    work.remove(path)
+
+
+def test_streams_of_a_file_share_its_list(work, map_disk):
+    work.spare_records()
+    path = work.write("a.bin", 7000)
+    stream = Path(f"{path}:stream")
+    stream.write_bytes(bytes(7000 * CLUSTER))
+    own = path_in_map(path) + LIST
+    disk, _ = map_disk("--names")
+    start, length = disk.largest_gap()
+    moves = []
+    taken = []
+    disk.on_take = lambda file, *_: taken.append((file.path, len(moves) + 1))
+    for vcn in range(0, 7000, 2):
+        for part, lcn in (path, start + length // 2), (stream, start + length // 2 + 8000):
+            disk.move(disk.file(path_in_map(part)), lcn + vcn, vcn, 1)
+            moves.append((part, lcn + vcn, vcn, 1))
+    assert [name for name, _ in taken] == [own, own]  # it needs a second cluster later
+    before = 0
+    for clusters, (_, when) in enumerate(taken):
+        for move in moves[before:when - 10]:
+            patient_move(*move)
+        before = when - 10
+        lists = [file.clusters for file in map_disk("--names")[0].files if file.path == own]
+        assert sum(lists) == clusters
+    for move in moves[before:]:
+        patient_move(*move)
+    after, _ = map_disk("--names")
+    assert after.file(own).clusters == disk.file(own).clusters == 2
+    assert after.free_records == pytest.approx(disk.free_records, abs=1)
+    work.remove(path)
+
+
+def find_move_that_needs_a_record(disk, file, lcn):
+    """Return (vcn, count) of several pieces that need another record once they are together.
+
+    None if there is nothing like that at the moment.
+    """
+    begin = file.records or []
+    for i in range(len(begin)):
+        extents = extents_in_record(file.extents, begin, i)
+        if extents_size(extents) < 885:  # of 888
+            continue
+        for first, last in zip(extents[10:-41], extents[50:], strict=False):
+            copy = disk.copy()
+            own = copy.file(file.path)
+            copy.move(own, lcn, first[0], last[0] - first[0])
+            if len(own.records) > len(begin):
+                return first[0], last[0] - first[0]
+    return None
+
+
+def test_moves_need_records_only_for_a_while(work, map_disk):
+    """While the pieces of a file are brought together, there can be more of them at first."""
+    work.spare_records()
+    path = work.write("a.bin", 5000)
+    disk, _ = map_disk("--names")
+    file = disk.file(path_in_map(path))
+    start, length = disk.largest_gap()
+    assert length > 200_000
+    disk.move(file, start)  # Pieces that are close to each other need fewer bytes,
+    patient_move(path, start, 0, 5000)
+    rng = random.Random(0)
+    found = 0
+    for vcn in range(0, 5000, 2):
+        # and with different distances, the records are not always full to the same byte.
+        lcn = start + rng.choice([5000, 60_000]) + vcn
+        disk.move(file, lcn, vcn, 1)
+        patient_move(path, lcn, vcn, 1)
+        lcn = start + 120_000 + 5000 * found
+        if several := find_move_that_needs_a_record(disk, file, lcn):
+            before = disk.free_records
+            disk.move(file, lcn, *several)
+            patient_move(path, lcn, *several)
+            after, _ = map_disk("--names")
+            assert after.free_records == disk.free_records == before - 1
+            found += 1
+            if found == 3:
+                break
+    assert found == 3
+    assert merge_extents(fsutil_extents(path)) == file.extents
+    work.remove(path)
 
 
 def test_mft_grows_during_moves(work, map_disk):
@@ -480,14 +632,14 @@ def test_mft_grows_during_moves(work, map_disk):
     elsewhere = 0
     for path, lcn, vcn, count in moves:
         try:
-            windows_move(path, lcn + elsewhere, vcn, count)
+            patient_move(path, lcn + elsewhere, vcn, count)
         except PermissionError:
             # Without space behind the MFT, NTFS often continues it right after the last piece
             # that was moved, where the next one should go.
             assert not space_behind_it
             assert map_disk("--names")[0].next_extent(lcn)[0].path == "\\$MFT"
             elsewhere = -(length // 4)
-            windows_move(path, lcn + elsewhere, vcn, count)
+            patient_move(path, lcn + elsewhere, vcn, count)
     after, _ = map_disk("--names")
     assert after.file("\\$MFT").clusters == disk.file("\\$MFT").clusters == before + 64
     if space_behind_it:  # otherwise the simulator can only guess where the rest goes
@@ -536,6 +688,102 @@ def test_move_is_refused_if_the_mft_cannot_grow(work, map_disk):
         filler.unlink(missing_ok=True)
 
 
+def set_size(path, clusters):
+    """Change the size of a file without writing anything. Python would write zeros."""
+    with path.open("r+b", buffering=0) as stream:
+        handle = wintypes.HANDLE(msvcrt.get_osfhandle(stream.fileno()))
+        k32 = volumes.load_kernel32()
+        assert k32.SetFilePointerEx(handle, ctypes.c_longlong(clusters * CLUSTER), None, 0)
+        assert k32.SetEndOfFile(handle)
+
+
+def leave_free(filler, clusters):
+    """Make a file so large that exactly this many clusters are free."""
+    for _ in range(10):
+        missing = sum(count for _, count in list_gaps()) - clusters
+        if not missing:
+            return
+        set_size(filler, filler.stat().st_size // CLUSTER + missing)
+    pytest.fail(f"there are {missing} clusters too many")
+
+
+@pytest.mark.parametrize(("available", "accepted"), [(64, False), (65, True)])
+def test_space_for_the_mft_and_a_list(work, map_disk, available, accepted):
+    """In one move, the MFT has to grow by 64 clusters and the list of a file needs one."""
+    # Without this, Windows needed the record one move earlier in a quarter of the runs, but only
+    # after another test had just deleted a file that filled the volume. It is not known why.
+    remount()
+    work.spare_records()
+    path = work.write("a.bin", 7000)
+    own = path_in_map(path)
+    small = work.dir / "small"
+    small.mkdir()
+    filler = work.dir / "filler.bin"
+    filler.touch()
+    try:
+        disk, _ = map_disk("--names")
+        start, length = disk.largest_gap()
+        moves, taken = split_up(disk.copy(), path, start + length // 2)
+        (when,) = [count for name, count in taken if name == own + LIST]
+        for _, *move in moves[:when - 10]:
+            patient_move(path, *move)
+            disk.move(disk.file(own), *move)
+        begin = disk.file(own).records
+
+        # The filler can need records and the folder clusters, so this takes a few attempts.
+        numbers = iter(range(10_000))
+        for _ in range(8):
+            leave_free(filler, disk.reserved + available)
+            disk, _ = map_disk("--names")
+            if not disk.free_records:
+                break
+            create_files(small, islice(numbers, disk.free_records))
+        assert (disk.available, disk.free_records) == (available, 0)
+        remount()
+        disk.file(own).records = begin[:]
+        size = disk.file(MFT).clusters
+
+        after, result, lcn = disk, None, 0
+        spots = iter([lcn + i for lcn, count in disk.gaps() for i in range(count)])
+        for i in range(when - 10, when + 10):
+            vcn = moves[i][2]
+            result = None
+            refused = 0
+            while result is None:
+                lcn = lcn if refused else next(spots)
+                try:
+                    windows_move(path, lcn, vcn, 1)
+                    result = True
+                except PermissionError:
+                    refused = 0  # a cluster that has just been freed, or that NTFS has taken
+                except OSError as exc:
+                    assert exc.winerror == 112  # not enough space
+                    refused += 1
+                    # What the last moves have freed might not count yet.
+                    run("fsutil", "volume", "flush", DRIVE)
+                    if refused > 1:
+                        result = False
+            try:
+                disk.move(disk.file(own), lcn, vcn, 1)
+                assert result, i
+            except MoveError:
+                assert not result, i
+            after, _ = map_disk("--names")
+            assert after.file(MFT).clusters == disk.file(MFT).clusters
+            if after.file(MFT).clusters > size:
+                break
+        assert result == accepted
+        assert after.file(MFT).clusters == size + 64
+        assert any(file.path == own + LIST for file in after.files) == accepted
+        assert after.free_records == disk.free_records
+        assert disk.available == 0
+        assert after.available <= 1  # something else can have freed a cluster
+        assert after.file(own).extents == disk.file(own).extents
+        work.remove(path)
+    finally:
+        filler.unlink(missing_ok=True)
+
+
 def simulated_move(disk):
     return lambda path, *move: disk.move(disk.file(path_in_map(path)), *move)
 
@@ -549,9 +797,7 @@ class RealNtfs(Ntfs):
 
     def restart(self):
         super().restart()
-        run("fsutil", "volume", "flush", DRIVE)
-        result = run("fsutil", "volume", "dismount", DRIVE)
-        assert result.returncode == 0, result.stdout + result.stderr
+        remount()
 
     def extend(self, file, count, bit_by_bit=False):
         super().extend(file, count, bit_by_bit)
@@ -560,17 +806,12 @@ class RealNtfs(Ntfs):
             path.mkdir(exist_ok=True)  # the index grows by itself
             return
         with path.open("ab", buffering=0) as stream:
-            if bit_by_bit:
-                for _ in range(count):
-                    stream.write(bytes(CLUSTER))
-            else:
-                # Like programs that say how large a file will be, such as Explorer. Python's
-                # truncate() would write zeros bit by bit.
-                handle = wintypes.HANDLE(msvcrt.get_osfhandle(stream.fileno()))
-                size = ctypes.c_longlong(file.clusters * CLUSTER)
-                k32 = volumes.load_kernel32()
-                assert k32.SetFilePointerEx(handle, size, None, 0)
-                assert k32.SetEndOfFile(handle)
+            for _ in range(count if bit_by_bit else 0):
+                stream.write(bytes(CLUSTER))
+        if bit_by_bit:
+            return
+        # Like programs that say how large a file will be, such as Explorer
+        set_size(path, file.clusters)
 
     def delete(self, file):
         super().delete(file)
