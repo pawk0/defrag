@@ -16,6 +16,7 @@ import sys
 import time
 from contextlib import suppress
 from ctypes import wintypes
+from itertools import islice
 from pathlib import Path
 
 import pytest
@@ -72,6 +73,16 @@ def windows_move(path, lcn, vcn, count):
         error, _ = volumes.device_control(k32, volume, FSCTL_MOVE_FILE, data)
         if error:
             raise ctypes.WinError(error)
+
+
+def create_files(folder, numbers):
+    """Create empty files, which only need records in the MFT."""
+    for number in numbers:
+        try:
+            (folder / f"{number}").touch()
+        except OSError:  # happened once in thousands of times, perhaps as the MFT was growing
+            time.sleep(0.2)
+            (folder / f"{number}").touch()
 
 
 def patient_move(path, lcn, vcn, count):
@@ -173,8 +184,7 @@ class Workspace:
         """
         folder = self.dir / "spare"
         folder.mkdir()
-        for i in range(count):
-            (folder / f"{i}").touch()
+        create_files(folder, range(count))
         shutil.rmtree(folder)
 
     def remove(self, path):
@@ -708,13 +718,14 @@ def test_space_for_the_mft_and_a_list(work, map_disk, available, accepted):
             disk.move(disk.file(own), *move)
         begin = disk.file(own).records
 
-        leave_free(filler, disk.reserved + available + 100)  # needs records too
-        names = iter(range(10_000))
-        while missing := map_disk("--names")[0].free_records:
-            for _ in range(missing):
-                (small / f"{next(names)}").touch()
-        leave_free(filler, disk.reserved + available)
-        disk, _ = map_disk("--names")
+        # The filler can need records and the folder clusters, so this takes a few attempts.
+        numbers = iter(range(10_000))
+        for _ in range(8):
+            leave_free(filler, disk.reserved + available)
+            disk, _ = map_disk("--names")
+            if not disk.free_records:
+                break
+            create_files(small, islice(numbers, disk.free_records))
         assert (disk.available, disk.free_records) == (available, 0)
         disk.file(own).records = begin[:]
         size = disk.file(MFT).clusters
@@ -724,16 +735,21 @@ def test_space_for_the_mft_and_a_list(work, map_disk, available, accepted):
         for i in range(when - 10, when + 10):
             vcn = moves[i][2]
             result = None
+            refused = 0
             while result is None:
-                lcn = next(spots)
+                lcn = lcn if refused else next(spots)
                 try:
                     windows_move(path, lcn, vcn, 1)
                     result = True
                 except PermissionError:
-                    continue  # a cluster that has just been freed, or that NTFS has taken
+                    refused = 0  # a cluster that has just been freed, or that NTFS has taken
                 except OSError as exc:
                     assert exc.winerror == 112  # not enough space
-                    result = False
+                    refused += 1
+                    # What the last moves have freed might not count yet.
+                    run("fsutil", "volume", "flush", DRIVE)
+                    if refused > 1:
+                        result = False
             try:
                 disk.move(disk.file(own), lcn, vcn, 1)
                 assert result, i
