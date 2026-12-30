@@ -18,9 +18,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {probe: small, size: 512}
+          - {probe: styles1, size: 512}
+          - {probe: styles2, size: 512}
+          - {probe: styles3, size: 512}
+          - {probe: styles4, size: 512}
           - {probe: medium, size: 4096}
-          - {probe: large, size: 16384}
+          - {probe: large1, size: 16384}
+          - {probe: large2, size: 16384}
+          - {probe: large3, size: 16384}
     env:
       PYTHONUTF8: "1"
       DEFRAG_TEST_DRIVE: "T:"

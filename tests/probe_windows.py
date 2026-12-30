@@ -36,7 +36,7 @@ def check_label():
 
 def reformat():
     check_label()
-    result = tw.run("format", DRIVE, "/FS:NTFS", "/Q", "/V:DEFRAGTEST", "/Y", "/X")
+    result = tw.run("format.com", DRIVE, "/FS:NTFS", "/Q", "/V:DEFRAGTEST", "/Y", "/X")
     assert not result.returncode, result.stdout + result.stderr
 
 
@@ -229,29 +229,34 @@ def record(name, style, settle, detailed, seed=0, most_full=0.75):
           f"{after.free} free", flush=True)
 
 
-SMALL = [
-    ("system", "once", True, True), ("busy", "once", True, True),
-    ("system", "once", False, True), ("busy", "once", False, True),
-    ("system", "fsync", True, True), ("busy", "fsync", True, True),
-    ("busy", "chunks64", True, True), ("busy", "chunks4", True, True),
-    ("busy", "prealloc", True, True), ("busy", "setend", True, True),
-    ("system", "setend", True, True), ("media", "setend", True, True),
-    ("full", "once", True, True), ("system", "once", True, False),
-]
-MEDIUM = [("system", "once", True, False), ("busy", "once", True, False),
-          ("busy", "setend", True, False), ("full", "setend", True, False)]
-LARGE = [("busy", "setend", True, False), ("media", "setend", True, False),
-         ("system", "setend", True, False), ("full", "setend", True, False)]
+CASES = {
+    "styles1": [("system", "once", True, True), ("busy", "once", True, True),
+                ("system", "once", False, True), ("busy", "once", False, True)],
+    "styles2": [("system", "fsync", True, True), ("busy", "fsync", True, True),
+                ("busy", "chunks64", True, True), ("busy", "chunks4", True, True)],
+    "styles3": [("busy", "prealloc", True, True), ("busy", "setend", True, True),
+                ("system", "setend", True, True), ("media", "setend", True, True)],
+    "styles4": [("full", "once", True, True), ("system", "once", True, False),
+                ("full", "setend", True, True), ("media", "once", True, True)],
+    "medium": [("busy", "setend", True, False), ("full", "setend", True, False),
+               ("system", "setend", True, False), ("busy", "once", True, False)],
+    "large1": [("busy", "setend", True, False), ("media", "setend", True, False)],
+    "large2": [("system", "setend", True, False)],
+    "large3": [("full", "setend", True, False)],
+}
 
 
 def main():
     check_label()
     OUT.mkdir(exist_ok=True)
-    for case in {"small": SMALL, "medium": MEDIUM, "large": LARGE}[sys.argv[1]]:
+    failed = False
+    for case in CASES[sys.argv[1]]:
         try:
             record(*case, most_full=0.97)
         except Exception:  # noqa: BLE001
             traceback.print_exc(file=sys.stdout)
+            failed = True
+    sys.exit(failed)
 
 
 main()
