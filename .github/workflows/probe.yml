@@ -1,0 +1,49 @@
+name: Probe
+
+# Temporary: runs tests/probe_windows.py, see there.
+on:
+  push:
+    branches: ["claude/practical-dijkstra-yxvleb"]
+    paths: ["tests/probe_windows.py", ".github/workflows/probe.yml"]
+
+permissions:
+  contents: read
+
+jobs:
+  record:
+    name: ${{ matrix.probe }}
+    runs-on: windows-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {probe: small, size: 512}
+          - {probe: medium, size: 4096}
+          - {probe: large, size: 16384}
+    env:
+      PYTHONUTF8: "1"
+      DEFRAG_TEST_DRIVE: "T:"
+    steps:
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@v7
+      - name: Create a throwaway virtual disk
+        shell: pwsh
+        run: |
+          @"
+          create vdisk file="$env:RUNNER_TEMP\test.vhdx" maximum=${{ matrix.size }} type=expandable
+          attach vdisk
+          create partition primary
+          format fs=ntfs quick label=DEFRAGTEST
+          assign letter=T
+          "@ | Set-Content -Encoding ascii "$env:RUNNER_TEMP\disk.txt"
+          diskpart /s "$env:RUNNER_TEMP\disk.txt"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Probe
+        run: uv run --locked --group test python tests/probe_windows.py ${{ matrix.probe }}
+      - uses: actions/upload-artifact@v5
+        if: ${{ !cancelled() }}
+        with:
+          name: traces-${{ matrix.probe }}
+          path: traces
+          compression-level: 0

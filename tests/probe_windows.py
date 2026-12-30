@@ -1,0 +1,257 @@
+# pyrefly: ignore-errors
+"""Temporary: records where NTFS puts the files of made-up disks, to compare it with Disk.
+
+Formats the drive again and again. Has the same requirements as test_windows.py.
+"""
+
+import ctypes
+import gzip
+import json
+import msvcrt
+import os
+import random
+import struct
+import sys
+import time
+import traceback
+from pathlib import Path
+
+sys.path[:0] = [str(Path(__file__).parent), str(Path(__file__).parent.parent)]
+
+import test_windows as tw
+
+import diskmap
+import volumes
+from simulator.generate import PROFILES, Usage
+
+DRIVE = tw.DRIVE
+K32 = volumes.load_kernel32()
+GET_POINTERS = 0x00090073
+OUT = Path("traces")
+
+
+def check_label():
+    assert "DEFRAGTEST" in tw.run("cmd", "/c", "vol", DRIVE).stdout, "not the test drive"
+
+
+def reformat():
+    check_label()
+    result = tw.run("format", DRIVE, "/FS:NTFS", "/Q", "/V:DEFRAGTEST", "/Y", "/X")
+    assert not result.returncode, result.stdout + result.stderr
+
+
+def flush():
+    tw.run("fsutil", "volume", "flush", DRIVE)
+
+
+def take_map():
+    flush()
+    with volumes.open_volume(K32, DRIVE) as volume:
+        entries = list(diskmap.read_layout(K32, volume))
+        free, clusters = volumes.scan_volume(K32, volume)
+    files = diskmap.list_files(entries, True)
+    return diskmap.make_consistent(files, free, clusters, volumes.get_cluster_size(K32, DRIVE))[0]
+
+
+def volume_data(volume):
+    out = ctypes.create_string_buffer(96)
+    error, _ = volumes.device_control(
+        K32, volume, volumes.FSCTL_GET_NTFS_VOLUME_DATA, (ctypes.c_char * 0)(), out)
+    assert not error
+    fields = struct.unpack("<5q4I5q", out.raw)
+    return {"clusters": fields[2], "free": fields[3], "reserved": fields[4],
+            "mft_valid": fields[9], "zone": fields[12:14]}
+
+
+def extents_of(fd):
+    """Return [[lcn, count], ...] of an open file."""
+    handle = msvcrt.get_osfhandle(fd)
+    result, vcn = [], 0
+    out = ctypes.create_string_buffer(65536)
+    while True:
+        error, _ = volumes.device_control(
+            K32, handle, GET_POINTERS, ctypes.c_longlong(vcn), out)
+        if error == 38:
+            return result
+        assert error in (0, volumes.ERROR_MORE_DATA), error
+        count, vcn = struct.unpack_from("<I4xq", out)
+        for next_vcn, lcn in struct.iter_unpack("<qq", out.raw[16:16 + 16 * count]):
+            result.append([lcn, next_vcn - vcn])
+            vcn = next_vcn
+        if not error:
+            return result
+
+
+def bitmap(volume):
+    return b"".join(piece[2] for piece in volumes.read_bitmap(K32, volume))
+
+
+def runs_of(value, base):
+    """Return [[first, count], ...] for the set bits in a number."""
+    runs = []
+    while value:
+        skip = (value & -value).bit_length() - 1
+        value >>= skip
+        length = (~value & (value + 1)).bit_length() - 1
+        runs.append([base + skip, length])
+        value >>= length
+        base += skip + length
+    return runs
+
+
+def changes(old, new):
+    """Return (runs that were taken, runs that were freed)."""
+    if old == new:
+        return [], []
+    a, b = int.from_bytes(old, "little"), int.from_bytes(new, "little")
+    return runs_of(b & ~a, 0), runs_of(a & ~b, 0)
+
+
+def operations_of(name, disk, seed, most_full):
+    """Return the operations of a made-up disk."""
+    log, inside = [], []
+    create, extend, delete = disk.create, disk.extend, disk.delete
+
+    def new_create(path, count, *times):
+        log.append(("create", path, count))
+        inside.append(1)
+        file = create(path, count, *times)
+        inside.pop()
+        return file
+
+    def new_extend(file, count):
+        if not inside:
+            log.append(("extend", file.path, count))
+        extend(file, count)
+
+    def new_delete(file):
+        log.append(("delete", file.path, 0))
+        delete(file)
+
+    disk.create, disk.extend, disk.delete = new_create, new_extend, new_delete
+    profile = PROFILES[name]
+    usage = Usage(disk, profile, random.Random(seed))
+    used = int(disk.clusters * min(profile.full, most_full))
+    usage.fill(used)
+    while usage.files and usage.written < used * (1 + profile.turnover):
+        log.append(("clean", "", 0))
+        usage.clean_up(int(used * 0.85))
+        log.append(("cleaned", "", 0))
+        usage.fill(used)
+    return log
+
+
+def write(fd, count, style):
+    size = count * tw.CLUSTER
+    if style == "setend":
+        os.ftruncate(fd, os.fstat(fd).st_size + size)
+        return
+    step = {"chunks4": 4096, "chunks64": 65536}.get(style, size)
+    if style == "prealloc":
+        start = os.fstat(fd).st_size
+        os.ftruncate(fd, start + size)
+        os.lseek(fd, start, os.SEEK_SET)
+    block = bytes(step)
+    for at in range(0, size, step):
+        os.write(fd, block[:size - at])
+    if style == "fsync":
+        os.fsync(fd)
+
+
+def record(name, style, settle, detailed, seed=0, most_full=0.75):
+    reformat()
+    base = Path(f"{DRIVE}\\u")
+    base.mkdir()
+    disk = take_map()
+    log = operations_of(name, disk.copy(), seed, most_full)
+    title = f"{disk.clusters}-{name}-{style}-{'settle' if settle else 'fast'}-{seed}"
+    began = time.perf_counter()
+    failed = 0
+    with volumes.open_volume(K32, DRIVE) as volume, gzip.open(
+            OUT / f"{title}.jsonl.gz", "wt", encoding="ascii") as out:
+        def put(entry):
+            out.write(json.dumps(entry, separators=(",", ":")) + "\n")
+
+        put({**volume_data(volume), "files": [
+            [file.path, [extent[1:] for extent in file.extents], file.fixed]
+            for file in disk.files]})
+        last = bitmap(volume)
+        for number, (kind, path, count) in enumerate(log):
+            target = Path(f"{base}{path}")
+            opened = closed = []
+            try:
+                if kind == "cleaned" and settle:
+                    flush()
+                elif kind in ("clean", "cleaned"):
+                    pass
+                elif path.endswith("\\"):
+                    if kind == "create":
+                        target.mkdir(parents=True, exist_ok=True)
+                elif kind == "delete":
+                    target.unlink()
+                else:
+                    flags = os.O_RDWR | os.O_BINARY | os.O_APPEND
+                    if kind == "create":
+                        flags |= os.O_CREAT | os.O_EXCL
+                    if style in ("prealloc", "setend"):
+                        flags &= ~os.O_APPEND
+                    fd = os.open(target, flags)
+                    try:
+                        write(fd, count, style)
+                        if detailed:
+                            opened = extents_of(fd)
+                    finally:
+                        os.close(fd)
+                    fd = os.open(target, os.O_RDONLY | os.O_BINARY)
+                    closed = extents_of(fd)
+                    os.close(fd)
+            except OSError as exc:
+                failed += 1
+                if failed < 5:
+                    print("   ", kind, path, count, exc)
+            taken = freed = []
+            if detailed or kind == "cleaned" or number % 5000 == 0:
+                now = bitmap(volume)
+                taken, freed = changes(last, now)
+                last = now
+            put([kind, path, count, opened if opened != closed else 0, closed, taken, freed,
+                 round(time.perf_counter() - began, 3)])
+        seconds = time.perf_counter() - began
+        after = take_map()
+        put({**volume_data(volume), "files": [
+            [file.path, [extent[1:] for extent in file.extents], file.fixed]
+            for file in after.files]})
+    pieces = [file.fragments for file in after.files
+              if file.movable and not file.path.endswith("\\") and file.path.startswith("\\u\\")]
+    print(f"{title}: {len(log)} operations in {seconds:.0f} s, {failed} failed; {len(pieces)} "
+          f"files, {sum(p > 1 for p in pieces)} fragmented, {sum(pieces) - len(pieces)} extra "
+          f"pieces, {len(after.gaps())} gaps, largest {after.largest_gap()[1]}, "
+          f"{after.free} free", flush=True)
+
+
+SMALL = [
+    ("system", "once", True, True), ("busy", "once", True, True),
+    ("system", "once", False, True), ("busy", "once", False, True),
+    ("system", "fsync", True, True), ("busy", "fsync", True, True),
+    ("busy", "chunks64", True, True), ("busy", "chunks4", True, True),
+    ("busy", "prealloc", True, True), ("busy", "setend", True, True),
+    ("system", "setend", True, True), ("media", "setend", True, True),
+    ("full", "once", True, True), ("system", "once", True, False),
+]
+MEDIUM = [("system", "once", True, False), ("busy", "once", True, False),
+          ("busy", "setend", True, False), ("full", "setend", True, False)]
+LARGE = [("busy", "setend", True, False), ("media", "setend", True, False),
+         ("system", "setend", True, False), ("full", "setend", True, False)]
+
+
+def main():
+    check_label()
+    OUT.mkdir(exist_ok=True)
+    for case in {"small": SMALL, "medium": MEDIUM, "large": LARGE}[sys.argv[1]]:
+        try:
+            record(*case, most_full=0.97)
+        except Exception:  # noqa: BLE001
+            traceback.print_exc(file=sys.stdout)
+
+
+main()
