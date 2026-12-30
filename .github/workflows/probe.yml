@@ -44,7 +44,8 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Format it again with other options
         if: ${{ matrix.more }}
-        run: format T: /FS:NTFS /Q /V:DEFRAGTEST /Y /X ${{ matrix.more }}
+        shell: cmd
+        run: "format T: /FS:NTFS /Q /V:DEFRAGTEST /Y /X ${{ matrix.more }}"
       - name: Probe
         run: uv run --locked --group test python tests/probe_windows.py ${{ matrix.probes }}
       - name: Check the virtual disk for errors
