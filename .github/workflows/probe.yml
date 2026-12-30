@@ -42,7 +42,3 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Probe
         run: uv run --locked --group test python tests/probe_windows.py ${{ matrix.probe }}
-      - name: Print the traces
-        shell: bash
-        run: python -c "import base64,glob,gzip,lzma,textwrap; [print('TRACE', f, *textwrap.wrap(base64.b64encode(lzma.compress(gzip.open(f).read(), preset=9)).decode(), 8000), 'END', sep='
-') for f in sorted(glob.glob('traces/*'))]"

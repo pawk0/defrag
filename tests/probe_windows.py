@@ -4,14 +4,17 @@
 Formats the drive again and again. Has the same requirements as test_windows.py.
 """
 
+import base64
 import ctypes
 import gzip
 import json
+import lzma
 import msvcrt
 import os
 import random
 import struct
 import sys
+import textwrap
 import time
 import traceback
 from pathlib import Path
@@ -256,6 +259,9 @@ def main():
         except Exception:  # noqa: BLE001
             traceback.print_exc(file=sys.stdout)
             failed = True
+    for path in sorted(OUT.iterdir()):
+        text = base64.b64encode(lzma.compress(gzip.decompress(path.read_bytes()), preset=9))
+        print("TRACE", path.name, *textwrap.wrap(text.decode(), 8000), "END", sep="\n")
     sys.exit(failed)
 
 
