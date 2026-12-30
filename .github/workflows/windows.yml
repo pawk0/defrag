@@ -29,7 +29,7 @@ jobs:
           create vdisk file="$env:RUNNER_TEMP\test.vhdx" maximum=4096 type=expandable
           attach vdisk
           create partition primary
-          format fs=ntfs quick label=GAPSTEST
+          format fs=ntfs quick label=DEFRAGTEST
           assign letter=T
           "@ | Set-Content -Encoding ascii "$env:RUNNER_TEMP\disk.txt"
           diskpart /s "$env:RUNNER_TEMP\disk.txt"
@@ -38,7 +38,7 @@ jobs:
       - name: Map the virtual disk and move files on it
         run: uv run --locked --group test pytest -v tests/test_windows.py
         env:
-          GAPS_TEST_DRIVE: "T:"
+          DEFRAG_TEST_DRIVE: "T:"
 
       - name: Check the virtual disk for errors
         if: ${{ !cancelled() }}

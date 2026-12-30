@@ -1,7 +1,7 @@
 """Runs diskmap.py on a real NTFS volume, and carries out moves of the simulator there.
 
 Fills, fragments and rearranges the volume, so it only runs on a drive that is
-named in GAPS_TEST_DRIVE and labelled GAPSTEST. Needs an elevated prompt. File
+named in DEFRAG_TEST_DRIVE and labelled DEFRAGTEST. Needs an elevated prompt. File
 locations are checked with fsutil rather than with diskmap.py itself.
 """
 
@@ -21,7 +21,7 @@ import volumes
 from simulator.disk import MoveError
 from simulator.maps import read_map
 
-DRIVE = os.environ.get("GAPS_TEST_DRIVE", "")
+DRIVE = os.environ.get("DEFRAG_TEST_DRIVE", "")
 MAP_SCRIPT = Path(__file__).resolve().parent.parent / "diskmap.py"
 CLUSTER = 4096
 
@@ -31,7 +31,7 @@ FILE_FLAG_BACKUP_SEMANTICS = 0x02000000  # needed to open directories
 FSCTL_MOVE_FILE = 0x00090074
 
 pytestmark = pytest.mark.skipif(
-    sys.platform != "win32" or not DRIVE, reason="needs GAPS_TEST_DRIVE on Windows",
+    sys.platform != "win32" or not DRIVE, reason="needs DEFRAG_TEST_DRIVE on Windows",
 )
 
 
@@ -147,8 +147,8 @@ class Workspace:
 
 @pytest.fixture(scope="module", autouse=True)
 def check_label():
-    if "GAPSTEST" not in run("cmd", "/c", "vol", DRIVE).stdout:
-        raise RuntimeError(f"{DRIVE} is not labelled GAPSTEST, refusing to touch it")
+    if "DEFRAGTEST" not in run("cmd", "/c", "vol", DRIVE).stdout:
+        raise RuntimeError(f"{DRIVE} is not labelled DEFRAGTEST, refusing to touch it")
 
 
 @pytest.fixture

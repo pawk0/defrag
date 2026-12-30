@@ -38,6 +38,6 @@ Run the tests with [pytest](https://docs.pytest.org/):
 uv run --group test pytest
 ```
 
-`tests/test_windows.py` moves real files, so it is skipped unless `GAPS_TEST_DRIVE` names a
-throwaway NTFS volume labelled `GAPSTEST`, such as the virtual disk that the Windows workflow
+`tests/test_windows.py` moves real files, so it is skipped unless `DEFRAG_TEST_DRIVE` names a
+throwaway NTFS volume labelled `DEFRAGTEST`, such as the virtual disk that the Windows workflow
 creates. The other tests run on any system.

@@ -6,7 +6,7 @@
 Decide by what the code touches:
 
 **Test on Linux** if it only computes, parses or prints. These tests must pass on any
-system, without `GAPS_TEST_DRIVE`:
+system, without `DEFRAG_TEST_DRIVE`:
 
 - in `tests/test_volumes.py`: finding gaps in a volume bitmap that is already in memory
 - in `tests/test_simulator.py`: the simulator, the algorithms, the commands of
@@ -38,5 +38,5 @@ needs a passing run of the Windows workflow, even if only the Linux tests were c
 it. The workflow starts when one of them is pushed. On Linux the Windows tests are skipped,
 and skipped is not passed: if they have not run on Windows, say so.
 
-The Windows tests fill and rearrange a whole volume. Only ever set `GAPS_TEST_DRIVE` to a
-throwaway one, and do not weaken the check for the `GAPSTEST` label.
+The Windows tests fill and rearrange a whole volume. Only ever set `DEFRAG_TEST_DRIVE` to a
+throwaway one, and do not weaken the check for the `DEFRAGTEST` label.
