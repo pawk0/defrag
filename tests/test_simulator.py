@@ -17,8 +17,9 @@ from simulator import records, sizes
 from simulator.disk import MFT, Disk, DiskError, File, MoveError
 from simulator.drawing import draw, overview, parse_drawing
 from simulator.drives import DRIVES, Clock, Drive, reading_time
-from simulator.generate import PROFILES, make_disk, make_puzzle
+from simulator.generate import PROFILES, make_disk, make_puzzle, system_files
 from simulator.maps import MapError, read_map, write_map
+from simulator.ntfs import Ntfs
 from simulator.runs import Gaps
 from simulator.trial import (
     check_puzzle,
@@ -340,6 +341,21 @@ def test_mft_grows():
     assert split_up(disk, disk.file("\\a.bin"), 5000) == []
 
 
+def test_where_ntfs_takes_clusters():
+    # The zone behind the MFT is from 164 to 1164, with something in the way at 169.
+    files = [File(MFT, [(0, 100, 64)], "system file"), File("\\in the way", [(0, 169, 1)]),
+             File("\\a.bin", [(0, 1300, 700)]), File("\\b.bin", [(0, 2080, 700)])]
+    disk = Disk(8000, files, free_records=3)
+    (_, path, *_), *_ = split_up(disk, disk.file("\\a.bin"), 5000)
+    assert path == MFT
+    # First what is directly behind it, then the smallest gap outside of the zone
+    assert disk.file(MFT).extents == [(0, 100, 64 + 5), (69, 2000, 59)]
+    # Now the zone is behind that, and the first cluster of b.bin has made room.
+    disk = Disk(8000, disk.files, free_records=0)
+    split_up(disk, disk.file("\\b.bin"), 6000)
+    assert disk.file(MFT).extents[1] == (69, 2000, 59 + 22)
+
+
 def test_move_is_refused_without_space_for_the_mft():
     disk = disk_with_mft(3)
     file = disk.file("\\a.bin")
@@ -386,16 +402,28 @@ def test_impossible_disks(files, message):
 
 def test_files_written_by_programs():
     disk = Disk(100, [File("\\fixed", [(0, 20, 1), (1, 50, 1)], "in the way")])
-    file = disk.create("\\a", 18)  # the smallest gap that is large enough
-    assert file.extents == [(0, 0, 18)]
-    disk.extend(file, 12)  # what fits directly behind it, then elsewhere
+    file = disk.create("\\a")
+    disk.append(file, 0, 18)
+    disk.append(file, 18, 2)
+    disk.append(file, 21, 10)
     assert file.extents == [(0, 0, 20), (20, 21, 10)]
-    disk.extend(file, 60)  # in several pieces if nothing else is left
-    assert file.extents == [(0, 0, 20), (20, 21, 29), (49, 51, 41)]
-    assert file.clusters == 90
-    assert disk.free == 8
-    with pytest.raises(DiskError, match="with 8 free"):
-        disk.extend(file, 9)
+    assert (file.clusters, disk.free) == (30, 68)
+    for lcn, count in [(18, 1), (49, 2), (99, 2), (60, 0)]:
+        with pytest.raises(DiskError, match="not all free"):
+            disk.append(file, lcn, count)
+    with pytest.raises(DiskError, match="already a file"):
+        disk.create("\\a")
+    file.records = [0, 20]
+    disk.truncate(file, 25)
+    assert file.extents == [(0, 0, 20), (20, 21, 5)]
+    assert file.records is None  # where they begin now has to be guessed
+    file.records = [0, 20]
+    disk.append(file, 26, 1)
+    assert file.records is None
+    disk.truncate(file, 7)
+    assert file.extents == [(0, 0, 7)]
+    assert (file.clusters, disk.free) == (7, 91)
+    assert disk.gaps() == [(7, 13), (21, 29), (51, 49)]
     disk.delete(file)
     assert disk.gaps() == [(0, 20), (21, 29), (51, 49)]
     assert disk.next_extent(0) == (disk.file("\\fixed"), 0, 20, 1)
@@ -407,6 +435,80 @@ def test_fragments():
     assert File("\\a", [(0, 5, 2), (2, 8, 3)]).fragments == 2
     # The hole in a sparse file takes no space, so the parts can still be together.
     assert File("\\a", [(0, 5, 2), (10, 7, 3)]).fragments == 1
+
+
+# Writing files like NTFS
+
+def make_volume(clusters, *gaps):
+    """Return an Ntfs volume with only these gaps. The $MFT is at the end."""
+    files = []
+    end = 0
+    for lcn, count in [*gaps, (clusters, 0)]:
+        files.append(File("\\$MFT" if lcn == clusters else f"\\{end}", [(0, end, lcn - end)],
+                          "in the way"))
+        end = lcn + count
+    return Ntfs(Disk(clusters, files))
+
+
+def test_new_files_go_to_the_smallest_known_gap():
+    volume = make_volume(200, (1, 30), (40, 10), (60, 3), (70, 12))
+    assert volume.create("\\a", 10).extents == [(0, 40, 10)]
+    file = volume.create("\\b", 5)
+    assert file.extents == [(0, 70, 5)]
+    volume.extend(file, 4)
+    assert file.extents == [(0, 70, 9)]  # directly behind its end if there is space
+    volume.extend(file, 8)
+    assert file.extents == [(0, 70, 12), (12, 1, 5)]
+    # In several pieces if no gap is large enough
+    assert volume.create("\\c", 27).extents == [(0, 6, 25), (25, 60, 2)]
+    with pytest.raises(ValueError, match="cannot add 2 clusters with 1 available"):
+        volume.extend(file, 2)
+
+
+def test_freed_space_is_not_known_at_once():
+    volume = make_volume(200, (10, 20), (100, 50))
+    volume.create("\\a", 20)
+    volume.delete(volume.disk.file("\\a"))
+    assert volume.create("\\b", 5).extents == [(0, 100, 5)]
+    volume.restart()
+    assert volume.create("\\c", 5).extents == [(0, 10, 5)]
+    # Without a restart it has to run out of known gaps first.
+    volume.delete(volume.disk.file("\\b"))
+    assert volume.create("\\d", 60).extents == [(0, 105, 45), (45, 15, 15)]
+    assert volume.create("\\e", 1).extents == [(0, 100, 1)]
+
+
+def test_only_the_longest_gaps_are_known():
+    # 70 gaps of 1 to 70 clusters in one page of the bitmap, and a tiny one in the next
+    gaps = [(100 * count, count) for count in range(1, 71)]
+    volume = make_volume(80000, *gaps, (40000, 2))
+    assert volume.create("\\a", 1).extents == [(0, 40000, 1)]
+    assert volume.create("\\b", 2).extents == [(0, 700, 2)]
+    assert volume.create("\\c", 70).extents == [(0, 7000, 70)]
+
+
+def test_files_written_bit_by_bit():
+    volume = make_volume(1000, (10, 1), (20, 3), (30, 4), (40, 100))
+    file = volume.create("\\a", 6, bit_by_bit=True)
+    # It takes 1, then 3 and then 4 clusters, and gives back the last 2 when it is closed.
+    assert file.extents == [(0, 10, 1), (1, 20, 3), (4, 30, 2)]
+    assert volume.disk.gaps() == [(32, 2), (40, 100)]
+    # These are not known to be free, so the file cannot go on there.
+    volume.extend(file, 1, bit_by_bit=True)
+    assert file.extents[2:] == [(4, 30, 2), (6, 40, 1)]
+    other = volume.create("\\b", 33, bit_by_bit=True)
+    assert other.extents == [(0, 41, 33)]
+    assert volume.create("\\c", 1).extents == [(0, 41 + 48, 1)]
+
+
+def test_space_behind_the_mft_is_kept_free():
+    volume = Ntfs(Disk(800, [File("\\$MFT", [(0, 100, 10)], "system file")]))
+    # An eighth of the volume behind the MFT is only used once the rest is full.
+    assert volume.create("\\a", 100).extents == [(0, 0, 100)]
+    assert volume.create("\\b", 590).extents == [(0, 210, 590)]
+    assert volume.create("\\c", 10).extents == [(0, 160, 10)]
+    assert volume.create("\\d", 90).extents == [(0, 170, 40), (40, 110, 50)]
+    assert volume.disk.free == 0
 
 
 # Algorithms
@@ -490,7 +592,7 @@ def test_mistakes_are_found():
         disk.delete(disk.file("\\B"))
 
     def add(disk):
-        disk.create("\\C", 1)
+        disk.append(disk.create("\\C"), 1, 1)
 
     def move_fixed(disk):
         disk.file("\\#").fixed = None
@@ -591,6 +693,21 @@ def test_made_up_disks(profile):
 
     assert extents(make_disk(profile, 2 ** 31, seed=1)) == extents(disk)
     assert extents(make_disk(profile, 2 ** 31, seed=2)) != extents(disk)
+
+
+@pytest.mark.parametrize("size", [2 ** 19, 2 ** 30, 6 * 2 ** 30 + 4096, 2 ** 37, 2 ** 44])
+def test_system_files_fit_on_disks_of_any_size(size):
+    clusters = size // 4096
+    for profile in PROFILES.values():
+        disk = Disk(clusters, system_files(clusters, profile))
+        _, start, count = disk.file("\\$MFT").extents[0]
+        if size > 2 ** 20:  # there is no space for that on tiny ones
+            assert disk.is_free(start + count, 1)
+
+
+def test_made_up_disk_without_space():
+    disk = make_disk(PROFILES["full"], 2 ** 26, full=1)
+    assert (disk.free, disk.available) == (1024, 0)
 
 
 def test_puzzles_are_varied():

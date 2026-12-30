@@ -15,6 +15,7 @@ USUAL_SIZE = 1024  # bytes; format /L makes them 4096
 RECORDS_AT_ONCE = 256  # by which the MFT grows if there is none left
 RESERVED_RECORDS = 24  # for system files, even if they do not exist
 
+MFT = "\\$MFT"
 LIST = "::$ATTRIBUTE_LIST"  # at the end of a path; what diskmap.py calls the list of a file
 ENTRY = 32  # bytes in the list for each record, and for the two attributes that follow
 OTHER_ENTRIES = 2

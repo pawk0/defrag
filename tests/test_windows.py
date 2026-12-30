@@ -19,8 +19,13 @@ import pytest
 import simulate
 import volumes
 from simulator.disk import MoveError, merge_extents
+from simulator.generate import PROFILES, use
 from simulator.maps import read_map
+from simulator.ntfs import Ntfs
 from simulator.records import LIST
+
+if sys.platform == "win32":
+    import msvcrt
 
 DRIVE = os.environ.get("DEFRAG_TEST_DRIVE", "")
 MAP_SCRIPT = Path(__file__).resolve().parent.parent / "diskmap.py"
@@ -510,3 +515,64 @@ def test_move_is_refused_if_the_mft_cannot_grow(work, map_disk):
 
 def simulated_move(disk):
     return lambda path, *move: disk.move(disk.file(path_in_map(path)), *move)
+
+
+class RealNtfs(Ntfs):
+    """Writes the same files to a folder on the test drive as to the simulated volume."""
+
+    def __init__(self, disk, folder):
+        self.dir = folder
+        super().__init__(disk)
+
+    def restart(self):
+        super().restart()
+        run("fsutil", "volume", "flush", DRIVE)
+        result = run("fsutil", "volume", "dismount", DRIVE)
+        assert result.returncode == 0, result.stdout + result.stderr
+
+    def extend(self, file, count, bit_by_bit=False):
+        super().extend(file, count, bit_by_bit)
+        path = Path(f"{self.dir}{file.path}")
+        if file.path.endswith("\\"):
+            path.mkdir(exist_ok=True)  # the index grows by itself
+            return
+        with path.open("ab", buffering=0) as stream:
+            if bit_by_bit:
+                for _ in range(count):
+                    stream.write(bytes(CLUSTER))
+            else:
+                # Like programs that say how large a file will be, such as Explorer. Python's
+                # truncate() would write zeros bit by bit.
+                handle = wintypes.HANDLE(msvcrt.get_osfhandle(stream.fileno()))
+                size = ctypes.c_longlong(file.clusters * CLUSTER)
+                k32 = volumes.load_kernel32()
+                assert k32.SetFilePointerEx(handle, size, None, 0)
+                assert k32.SetEndOfFile(handle)
+
+    def delete(self, file):
+        super().delete(file)
+        Path(f"{self.dir}{file.path}").unlink()
+
+
+def fragmentation(disk, folder=""):
+    """Return (fragmented files, extra pieces, gaps) without what NTFS itself has."""
+    pieces = [file.fragments for file in disk.files
+              if file.movable and file.path.startswith(folder) and not file.path.endswith("\\")]
+    return sum(count > 1 for count in pieces), sum(pieces) - len(pieces), len(disk.gaps())
+
+
+# This leaves many files and tiny gaps, so it comes last.
+@pytest.mark.parametrize("name", ["system", "busy"])
+def test_made_up_disks_are_as_fragmented_as_real_ones(work, map_disk, name):
+    disk, _ = map_disk("--names")
+    for file in disk.files:
+        file.fixed = "not part of this test"
+    used = disk.clusters - disk.free + 2 ** 17  # 512 MiB more
+    use(RealNtfs(disk, work.dir), PROFILES[name], used)
+    *pieces, gaps = fragmentation(disk)
+    *real_pieces, real_gaps = fragmentation(
+        map_disk("--names")[0], path_in_map(work.dir) + "\\")
+    # Single files end up elsewhere, as NTFS also needs space for itself in between. That
+    # changes the number of gaps by up to 40% on a single disk, but hardly on average.
+    assert pieces == pytest.approx(real_pieces, rel=0.2)
+    assert gaps == pytest.approx(real_gaps, rel=0.6)

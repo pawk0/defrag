@@ -4,7 +4,7 @@ name: Windows
 # run when something relevant changed.
 on:
   push:
-    paths: ["volumes.py", "diskmap.py", "simulator/disk.py", "simulator/runs.py", "simulator/maps.py", "simulator/records.py", "simulator/sizes.py", "tests/test_windows.py", "pyproject.toml", "uv.lock", ".python-version", ".github/workflows/windows.yml"]
+    paths: ["volumes.py", "diskmap.py", "simulator/disk.py", "simulator/runs.py", "simulator/maps.py", "simulator/ntfs.py", "simulator/generate.py", "simulator/records.py", "simulator/sizes.py", "tests/test_windows.py", "pyproject.toml", "uv.lock", ".python-version", ".github/workflows/windows.yml"]
   workflow_dispatch:
 
 permissions:
