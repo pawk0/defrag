@@ -51,6 +51,7 @@ def compare(name, seed):
     disk = take_map()
     for file in disk.files:
         file.fixed = "was there before"
+    disk.reserved += 500  # for the MFT, which grows in the meantime
     began = time.perf_counter()
     volume = tw.RealNtfs(disk, base)
     profile = PROFILES[name]
@@ -66,6 +67,11 @@ def compare(name, seed):
 def main():
     failed = False
     name, *seeds = sys.argv[1:]
+    if name == "test":
+        for _ in range(3):
+            print(tw.run(sys.executable, "-m", "pytest", "-sq", "-k", "made_up",
+                         "tests/test_windows.py").stdout)
+        return
     rows = []
     for seed in seeds:
         try:

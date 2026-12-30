@@ -8,6 +8,7 @@ it later. That is why it can cut up a large gap although there are smaller ones 
 
 from collections import Counter
 
+from simulator.disk import DiskError
 from simulator.runs import Gaps
 
 # When a volume is mounted, NTFS gets to know the longest gaps of each page of the bitmap.
@@ -52,6 +53,8 @@ class Ntfs:
 
     def extend(self, file, count, bit_by_bit=False):
         """Open a file, add clusters at its end and close it."""
+        if not 0 < count <= self.disk.available:
+            raise DiskError(f"cannot add {count} clusters with {self.disk.available} available")
         before = file.clusters
         if not bit_by_bit:
             self._allocate(file, count)
@@ -61,7 +64,7 @@ class Ntfs:
                 # Take all steps that fit into the same gap at once.
                 steps = min(self._space_behind(file) // step, -(-(count - size) // step))
                 step *= max(steps, 1)
-            self._allocate(file, min(step, self.disk.free))
+            self._allocate(file, min(step, self.disk.available))
         self.disk.truncate(file, before + count)
 
     def delete(self, file):
@@ -78,7 +81,9 @@ class Ntfs:
             lcn, space = self._find_gap(file, count)
             piece = min(count, space)
             self.disk.append(file, lcn, piece)
-            start, length = self._known.last_until(lcn)
+            gap = self._known.last_until(lcn)
+            assert gap
+            start, length = gap
             self._known.remove(start)
             if lcn > start:
                 self._known.add(start, lcn - start)
@@ -92,7 +97,9 @@ class Ntfs:
             return sum(file.extents[-1][1:]), space
         if not self._known:
             self._look_for_more()
-        return self._known.best_fit(count) or self._known.longest()
+        gap = self._known.best_fit(count) or self._known.longest()
+        assert gap
+        return gap
 
     def _space_behind(self, file):
         """Return how many clusters directly behind a file are known to be free."""

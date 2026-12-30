@@ -65,10 +65,10 @@ class Usage:
             parent = rng.choice(self.folders)[0]
             path = f"{parent}\\folder{self.next_name()}"
             self.folders.append((path, self.volume.create(f"{path}\\", 1), []))
-            if not self.disk.free:
+            if not self.disk.available:
                 return
         # A single file must not decide what the whole disk looks like.
-        clusters = min(int(size / CLUSTER_SIZE), self.disk.clusters // 20, self.disk.free)
+        clusters = min(int(size / CLUSTER_SIZE), self.disk.clusters // 20, self.disk.available)
         clusters = max(clusters, 1)
         growing = rng.random() < profile.growing
         first = min(clusters, 16) if growing else clusters
@@ -80,7 +80,7 @@ class Usage:
         self.written += first
         self.files += 1
         files.append(file)
-        if index and len(files) % FILES_PER_INDEX_CLUSTER == 0 and self.disk.free:
+        if index and len(files) % FILES_PER_INDEX_CLUSTER == 0 and self.disk.available:
             self.volume.extend(index, 1)
         if clusters > first:
             # Large files are written in larger pieces.
@@ -94,7 +94,7 @@ class Usage:
     def grow_file(self):
         entry = self.rng.choice(self.growing)
         file, missing, step = entry
-        piece = min(missing, step * self.rng.randint(1, 4), self.disk.free)
+        piece = min(missing, step * self.rng.randint(1, 4), self.disk.available)
         if piece:
             self.volume.extend(file, piece, bit_by_bit=True)
             self.written += piece
@@ -161,7 +161,12 @@ def make_disk(profile, size=None, full=None, seed=0):
 
 
 def use(volume, profile, used, seed=0):
-    """Write and delete files as a profile describes, until used clusters are in use."""
+    """Write and delete files as a profile describes, until used clusters are in use.
+
+    The volume is mounted again each time that space has been freed. A real one often is
+    not, and gets more fragmented then.
+    """
+    used = min(used, volume.disk.clusters - volume.disk.reserved)
     usage = Usage(volume, profile, random.Random(seed))
     usage.fill(used)
     # There are no files if the system files alone take more than that.

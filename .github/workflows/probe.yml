@@ -19,13 +19,14 @@ jobs:
       matrix:
         include:
           - {probe: "system 0 1 2 3 4 5 6 7", size: 512}
-          - {probe: "system 0 1", size: 4096}
+          - {probe: "system 0 1 2", size: 4096}
           - {probe: "busy 0 1 2 3 4 5 6 7", size: 512}
-          - {probe: "busy 0 1", size: 4096}
+          - {probe: "busy 0 1 2", size: 4096}
           - {probe: "media 0 1 2 3 4 5 6 7", size: 512}
-          - {probe: "media 0 1", size: 4096}
+          - {probe: "media 0 1 2", size: 4096}
           - {probe: "full 0 1 2 3 4 5 6 7", size: 512}
-          - {probe: "full 0 1", size: 4096}
+          - {probe: "full 0 1 2", size: 4096}
+          - {probe: "test", size: 4096}
     env:
       PYTHONUTF8: "1"
       DEFRAG_TEST_DRIVE: "T:"
