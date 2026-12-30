@@ -378,10 +378,13 @@ def test_made_up_disks_are_as_fragmented_as_real_ones(work, map_disk, name):
         file.fixed = "not part of this test"
     used = disk.clusters - disk.free + 2 ** 17  # 512 MiB more
     use(RealNtfs(disk, work.dir), PROFILES[name], used)
-    simulated = fragmentation(disk)
-    real = fragmentation(map_disk("--names")[0], path_in_map(work.dir) + "\\")
-    # Single files end up elsewhere, as NTFS also needs space for itself in between.
-    assert simulated == pytest.approx(real, rel=0.3)
+    *pieces, gaps = fragmentation(disk)
+    *real_pieces, real_gaps = fragmentation(
+        map_disk("--names")[0], path_in_map(work.dir) + "\\")
+    # Single files end up elsewhere, as NTFS also needs space for itself in between. That
+    # changes the number of gaps by up to 40% on a single disk, but hardly on average.
+    assert pieces == pytest.approx(real_pieces, rel=0.2)
+    assert gaps == pytest.approx(real_gaps, rel=0.6)
 
 
 def test_large_files_are_moved_in_pieces(work, map_disk):

@@ -165,7 +165,8 @@ operations on a real volume. The largest gap does not include the space behind t
 | `full` | simulator | 78 | 923 | 89 | 22 |
 | | Windows | 78 | 1010 | 96 | 950 |
 
-On a volume that is almost full, Windows leaves larger gaps than the simulator. What
+On a single disk, the number of gaps can be off by 40%. On a volume that is almost full,
+Windows leaves larger gaps than the simulator. What
 programs do is still made up. In particular, files that grow are written in steps of 4 KiB,
 and the volume is mounted again each time that files have been deleted. A real volume that is
 in use for longer than that has more unused gaps. To see how an algorithm does on a disk that
