@@ -20,6 +20,7 @@ import simulate
 import volumes
 from simulator.disk import MoveError, merge_extents
 from simulator.maps import read_map
+from simulator.records import LIST
 
 DRIVE = os.environ.get("DEFRAG_TEST_DRIVE", "")
 MAP_SCRIPT = Path(__file__).resolve().parent.parent / "diskmap.py"
@@ -213,6 +214,13 @@ def test_map(work, map_disk):
     info = run("fsutil", "fsinfo", "ntfsinfo", DRIVE).stdout
     reserved = re.search(r"Total Reserved Clusters\s*:\s*([\d,]+)", info)
     assert reserved and disk.reserved == int(reserved[1].replace(",", "")) > 0
+    assert re.search(rf"Bytes Per FileRecord Segment\s*:\s*{disk.record_size}\b", info)
+    for i in range(10):
+        (folder / f"{i}").touch()
+    assert map_disk()[0].free_records == disk.free_records - 10
+    for i in range(10):
+        (folder / f"{i}").unlink()
+    disk, _ = map_disk("--names")
     assert disk.gaps() == list_gaps()
     paths = [path for path in work.dir.iterdir() if path.is_file() and path.name != "small.txt"]
     assert len(paths) == 7
@@ -382,3 +390,123 @@ def test_space_that_windows_keeps(work, map_disk):
         assert move_on_both(disk, path, gap)  # 1 MiB is enough for a move of any size
     finally:
         filler.unlink(missing_ok=True)
+
+
+def split_up(disk, path, start):
+    """Bring every other cluster of a file elsewhere in the simulator.
+
+    Returns the moves, for windows_move, and after how many of them NTFS took clusters.
+    """
+    file = disk.file(path_in_map(path))
+    moves = []
+    taken = []
+    disk.on_take = lambda file, *_: taken.append((file.path, len(moves) + 1))
+    for vcn in range(0, file.clusters, 2):
+        disk.move(file, start + vcn, vcn, 1)
+        moves.append((path, start + vcn, vcn, 1))
+    return moves, taken
+
+
+def test_list_of_a_file_in_many_pieces(work, map_disk):
+    path = work.write("a.bin", 7000)
+    own = path_in_map(path) + LIST
+    disk, _ = map_disk("--names")
+    start, length = disk.largest_gap()
+    start += length // 2  # far from where Windows will put the list
+    moves, taken = split_up(disk, path, start)
+    (when,) = [count for name, count in taken if name == own]
+
+    # The simulator only knows roughly how Windows fills its records.
+    early, late = int(when * 0.95), int(when * 1.05)
+    for move in moves[:early]:
+        windows_move(*move)
+    assert own not in {file.path for file in map_disk("--names")[0].files}
+    for move in moves[early:late]:
+        windows_move(*move)
+    assert map_disk("--names")[0].file(own).clusters == 1
+    for move in moves[late:]:
+        windows_move(*move)
+    after, _ = map_disk("--names")
+    assert after.file(path_in_map(path)).extents == disk.file(path_in_map(path)).extents
+    assert after.file(own).clusters == disk.file(own).clusters
+    assert after.free_records == pytest.approx(disk.free_records, abs=8)
+    assert disk.free == pytest.approx(after.free, abs=2)
+
+    # It can be moved, and stays when the file is in one piece.
+    disk = after
+    assert disk.file(own).movable
+    windows_move(Path(f"{path}{LIST}"), start + 20000, 0, 1)
+    disk.move(disk.file(own), start + 20000)
+    assert move_on_both(disk, path, start + 10000)
+    after, _ = map_disk("--names")
+    assert after.file(own).extents == disk.file(own).extents == [(0, start + 20000, 1)]
+    assert after.free_records == disk.free_records
+
+
+def test_mft_grows_during_moves(work, map_disk):
+    path = work.write("a.bin", 1400)
+    small = work.dir / "small"
+    small.mkdir()
+    disk, _ = map_disk("--names")
+    for i in range(disk.free_records - 5):
+        (small / f"{i}").touch()
+    disk, _ = map_disk("--names")
+    assert disk.free_records == 5
+    before = disk.file("\\$MFT").clusters
+    end = sum(disk.file("\\$MFT").extents[-1][1:])
+    space_behind_it = disk.is_free(end, 64)
+    start, length = disk.largest_gap()
+    moves, taken = split_up(disk, path, start + length // 2)
+    assert {name for name, _ in taken} == {"\\$MFT"}
+    for move in moves:
+        windows_move(*move)
+    after, _ = map_disk("--names")
+    assert after.file("\\$MFT").clusters == disk.file("\\$MFT").clusters == before + 64
+    if space_behind_it:  # otherwise the simulator can only guess where the rest goes
+        assert after.file("\\$MFT").extents == disk.file("\\$MFT").extents
+    assert after.free_records == pytest.approx(disk.free_records, abs=3)
+    # Do not leave hundreds of tiny gaps for the next test.
+    assert sha256(path) == work.hashes.pop(path)
+    path.unlink()
+
+
+def test_move_is_refused_if_the_mft_cannot_grow(work, map_disk):
+    path = work.write("a.bin", 1400)
+    small = work.dir / "small"
+    small.mkdir()
+    disk, _ = map_disk("--names")
+    for i in range(disk.free_records - 5):
+        (small / f"{i}").touch()
+    filler = work.dir / "filler.bin"
+    disk, _ = map_disk("--names")
+    try:
+        size = (disk.available - 40) * CLUSTER
+        assert run("fsutil", "file", "createnew", str(filler), str(size)).returncode == 0
+        disk, _ = map_disk("--names")
+        assert disk.available == 40
+        refused = {}
+        for name, move in ("simulator", simulated_move(disk)), ("Windows", windows_move):
+            # Always onto a cluster that is free, as each move frees another one
+            now, _ = map_disk("--names")
+            old = {vcn + i: lcn + i for vcn, lcn, count in now.file(path_in_map(path)).extents
+                   for i in range(count)}
+            free = [lcn + i for lcn, count in now.gaps() for i in range(count)]
+            for vcn in range(1, 1400, 2):
+                try:
+                    move(path, free[0], vcn, 1)
+                except (MoveError, OSError) as exc:
+                    refused[name] = vcn, str(exc)
+                    break
+                free = [*free[1:], old[vcn]]
+        assert "the MFT is full" in refused["simulator"][1]
+        assert "WinError 112" in refused["Windows"][1]
+        assert refused["simulator"][0] == pytest.approx(refused["Windows"][0], rel=0.1)
+        after, _ = map_disk("--names")
+        assert after.free_records == disk.free_records == 0
+        assert after.free == disk.free
+    finally:
+        filler.unlink(missing_ok=True)
+
+
+def simulated_move(disk):
+    return lambda path, *move: disk.move(disk.file(path_in_map(path)), *move)

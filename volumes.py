@@ -21,8 +21,10 @@ FSCTL_GET_VOLUME_BITMAP = 0x0009006F
 ERROR_MORE_DATA = 234
 
 # NTFS_VOLUME_DATA_BUFFER: LARGE_INTEGER VolumeSerialNumber, NumberSectors, TotalClusters,
-# FreeClusters, TotalReserved, followed by 56 bytes about sectors and the MFT
-NTFS_VOLUME_DATA = struct.Struct("<32xq56x")
+# FreeClusters, TotalReserved, DWORD BytesPerSector, BytesPerCluster,
+# BytesPerFileRecordSegment, ClustersPerFileRecordSegment, LARGE_INTEGER MftValidDataLength,
+# followed by 32 bytes about where the MFT is
+NTFS_VOLUME_DATA = struct.Struct("<32xq8xI4xq32x")
 
 # VOLUME_BITMAP_BUFFER header: LARGE_INTEGER StartingLcn, BitmapSize
 BITMAP_HEADER = struct.Struct("<qq")
@@ -89,15 +91,30 @@ def device_control(k32, handle, code, data, out=None):
     return (0 if ok else ctypes.get_last_error()), returned.value
 
 
-def get_reserved_clusters(k32, volume):
-    """Return how many clusters NTFS keeps for itself. They are free in the bitmap."""
+def get_ntfs_data(k32, volume):
+    """Return (reserved clusters, bytes per record in the MFT, how many records it has).
+
+    NTFS keeps the reserved clusters for itself. They are free in the bitmap.
+    """
     out = ctypes.create_string_buffer(NTFS_VOLUME_DATA.size)
     error, _ = device_control(
         k32, volume, FSCTL_GET_NTFS_VOLUME_DATA, (ctypes.c_char * 0)(), out,
     )
     if error:
         raise ctypes.WinError(error)
-    return NTFS_VOLUME_DATA.unpack(out.raw)[0]
+    reserved, record_size, mft_bytes = NTFS_VOLUME_DATA.unpack(out.raw)
+    return reserved, record_size, mft_bytes // record_size
+
+
+def read_clusters(drive, extents, cluster_size):
+    """Return what is in the clusters of [(vcn, lcn, count), ...] on a drive such as "C:"."""
+    # This is not the path of a file.
+    with open("\\\\.\\" + drive, "rb", buffering=0) as volume:  # noqa: PTH123
+        parts = []
+        for _, lcn, count in extents:
+            volume.seek(lcn * cluster_size)
+            parts.append(volume.read(count * cluster_size))
+    return b"".join(parts)
 
 
 def read_bitmap(k32, volume):

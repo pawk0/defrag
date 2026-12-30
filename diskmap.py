@@ -25,6 +25,7 @@ from pathlib import Path
 import volumes
 from simulator.disk import Disk, File
 from simulator.maps import write_map
+from simulator.records import RESERVED_RECORDS
 from simulator.sizes import format_size
 
 FSCTL_QUERY_FILE_LAYOUT = 0x00090277
@@ -75,12 +76,14 @@ COMPRESSED_OR_SPARSE = stat.FILE_ATTRIBUTE_COMPRESSED | stat.FILE_ATTRIBUTE_SPAR
 # AttributeTypeCode
 DATA = 0x80
 INDEX_ALLOCATION = 0xA0
+BITMAP = 0xB0
 # The types of streams that Windows can move, according to "Defragmenting Files" in its
 # documentation: $ATTRIBUTE_LIST, $DATA, $INDEX_ALLOCATION, $BITMAP, $REPARSE_POINT, $EA
 # and $LOGGED_UTILITY_STREAM
-MOVABLE_TYPES = {0x20, DATA, INDEX_ALLOCATION, 0xB0, 0xC0, 0xE0, 0x100}
+MOVABLE_TYPES = {0x20, DATA, INDEX_ALLOCATION, BITMAP, 0xC0, 0xE0, 0x100}
 
 RECORD_MASK = (1 << 48) - 1  # the rest of a file reference counts how often it was reused
+MFT = 0
 ROOT = 5
 FIRST_USER_RECORD = 24  # those before it include the folder $Extend, full of system files
 DEEPEST_FOLDER = 1000
@@ -323,6 +326,12 @@ def list_files(entries, keep_names):
     ]
 
 
+def count_free_records(bitmap, count):
+    """Return how many of the records in the MFT can be used, given its bitmap."""
+    used = int.from_bytes(bitmap, "little") & (1 << count) - 1
+    return max(count - RESERVED_RECORDS - (used >> RESERVED_RECORDS).bit_count(), 0)
+
+
 def make_consistent(files, free, clusters, cluster_size):
     """Return (Disk, clusters whose owner is unknown).
 
@@ -423,7 +432,11 @@ def save_map(args):
         with volumes.open_volume(k32, args.drive) as volume:
             entries = list(read_layout(k32, volume))
             free, clusters = volumes.scan_volume(k32, volume)
-            reserved = volumes.get_reserved_clusters(k32, volume)
+            reserved, record_size, records = volumes.get_ntfs_data(k32, volume)
+        extents = [extent for entry in entries if entry.record == MFT
+                   for stream in entry.streams if stream.type == BITMAP
+                   for extent in stream.extents]
+        bitmap = volumes.read_clusters(args.drive, extents, cluster_size)
     except OSError as exc:
         if getattr(exc, "winerror", None) == ERROR_INVALID_FUNCTION:
             raise Failure(f"{args.drive} cannot be mapped; it has to be NTFS, and "
@@ -432,7 +445,8 @@ def save_map(args):
 
     files = list_files(entries, args.names)
     disk, unknown = make_consistent(files, free, clusters, cluster_size)
-    disk.reserved = reserved
+    disk = Disk(clusters, disk.files, cluster_size, reserved, record_size,
+                count_free_records(bitmap, records))
     write_map(args.file, disk)
     fixed = sum(not file.movable for file in disk.files)
     print(f"{args.file}: {format_size(clusters * cluster_size)}, "
