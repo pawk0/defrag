@@ -74,8 +74,18 @@ is enough for algorithms that only differ in the order.
 
 - raises an error, such as for a move onto clusters that are in use,
 - changes files in any other way than with `disk.move`,
-- leaves the files in more pieces than before, unless the MFT has grown, or
+- leaves the files in more pieces than before, unless the MFT has grown or the algorithm
+  allows it (see below), or
 - has moved a hundred times as much as there is on the disk and still goes on.
+
+Some algorithms split files on purpose, for example to get all the free space in one piece.
+Put this next to `run` in such an algorithm, and more pieces are no longer a mistake:
+
+```python
+MAY_FRAGMENT = True
+```
+
+`bench` still shows how many extra pieces there are.
 
 ## What the table of `bench` means
 

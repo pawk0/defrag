@@ -58,6 +58,7 @@ class Trial:
 def run_trial(algorithm, original, before, drive, on_move=None, on_take=None):
     """Run an algorithm on a copy of a disk.
 
+    It can set MAY_FRAGMENT = True if leaving the files in more pieces is not a mistake.
     before is the Layout of the original. on_move is called after each move, with the disk
     followed by the arguments of Disk.on_move, and on_take likewise when NTFS took clusters.
     """
@@ -93,9 +94,9 @@ def run_trial(algorithm, original, before, drive, on_move=None, on_take=None):
         return trial
     trial.layout = measure(disk, drive)
     # If the MFT has grown, it can be in the only place that was large enough for a file.
-    if not trial.problem and trial.layout.extra_pieces > before.extra_pieces and (
-        mft_size(disk) == mft_size(original)
-    ):
+    if (not trial.problem and not getattr(algorithm, "MAY_FRAGMENT", False)
+            and trial.layout.extra_pieces > before.extra_pieces
+            and mft_size(disk) == mft_size(original)):
         trial.problem = (f"the files are in {trial.layout.extra_pieces - before.extra_pieces} "
                          "more pieces than before")
     return trial

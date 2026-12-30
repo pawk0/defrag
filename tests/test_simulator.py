@@ -824,6 +824,27 @@ def test_mistakes_are_found():
         assert pytest.raises(AssertionError, match=message).matches(AssertionError(problem)), problem
 
 
+def test_algorithms_may_fragment_files_if_they_say_so():
+    def split(disk):
+        disk.move(disk.file("\\B"), 1, 1, 1)
+
+    def split_and_fail(disk):
+        split(disk)
+        raise KeyError("oops")
+
+    def problem(run, **settings):
+        disk = parse_drawing("A..BB.#")
+        algorithm = SimpleNamespace(run=run, **settings)
+        trial = run_trial(algorithm, disk, measure(disk, HDD), HDD)
+        assert trial.layout and trial.layout.extra_pieces == 1
+        return trial.problem
+
+    assert problem(split, MAY_FRAGMENT=True) is None
+    assert problem(split, MAY_FRAGMENT=False) == "the files are in 1 more pieces than before"
+    # Other mistakes are still found.
+    assert "KeyError: 'oops'" in (problem(split_and_fail, MAY_FRAGMENT=True) or "")
+
+
 def test_replay_refuses_moves_onto_other_files():
     disk = parse_drawing("AAB.")
     with pytest.raises(DiskError, match="Windows would refuse"):
