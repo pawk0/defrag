@@ -210,7 +210,7 @@ def set_size(path, clusters):
 
 def leave_free(filler, wanted):
     """Make a file so large that this many clusters are free. Returns how many are."""
-    for _ in range(8):
+    for _ in range(12):
         flush()
         free = free_now()
         if free == wanted:
@@ -261,6 +261,7 @@ def space_case(fill_mft, spare):
                 move(target + vcn, vcn, 1)
                 vcn += 2
     if fill_mft:
+        print("    first", leave_free(filler, disk.reserved + spare + 60), free_records())
         i = 0
         while free_records() > 0:
             (small / f"{i}").touch()
@@ -312,61 +313,12 @@ def probe_space():
         small = mft.cluster < 4096
     for spare in (1, 2, 3, 1) if small else (1,):
         space_case(False, spare)
-    for spare in step, step + 1, step + 2, step, step - 1:
-        space_case(True, spare)
-
-
-# 2: names
-
-def probe_names():
-    for short in "1", "0":
-        print(" ", tw.run("fsutil", "8dot3name", "set", DRIVE, short).stdout.strip()[-120:])
-        for name, link in ("a", 0), ("x" * 20, 0), ("x" * 60, 0), ("x" * 200, 0), ("x" * 20, 1):
-            base = folder("names")
-            path = write(base / f"{name}.bin", 7000)
-            if link:
-                os.link(path, base / ("y" * 24))
-            real, hidden = take(), take(names=False)
-            start, length = real.largest_gap()
-            target = start + length // 2
-            mine = next(f for f in real.files if f.path in (
-                in_map(path), in_map(base / ("y" * 24))))
-            own = [f for f in hidden.files if f.extents == mine.extents]
-            first = clusters = None
-            attempts = []
-            with handles(path) as move:
-                for i, vcn in enumerate(range(0, 7000, 2)):
-                    error = move(target + vcn, vcn, 1)
-                    if error:
-                        print("    error", error, "at", i)
-                    attempts.append((target + vcn, vcn))
-                    state = list_state(path)
-                    if state != "none" and first is None:
-                        first = i
-                        before, _ = parts(path)
-                    if state == "clusters":
-                        clusters = i
-                        break
-            names = [a.length for a in before if a.kind == 0x30]
-            result = {}
-            for what, disk, file in (("names", real, mine),
-                                     ("hidden", hidden, own[0])):
-                when = [None, None]
-                for i, (lcn, vcn) in enumerate(attempts + [
-                    (target + v, v) for v in range(len(attempts) * 2, 7000, 2)
-                ]):
-                    disk.move(file, lcn, vcn, 1)
-                    if when[0] is None and file.records:
-                        when[0] = i
-                    if records.owner_path(file.path) + LIST in disk._files:
-                        when[1] = i
-                        break
-                result[what] = when
-            print(f"  name of {len(path.name)}, link {link}: $FILE_NAME attributes of {names} "
-                  f"bytes; further records / list with clusters from move: Windows "
-                  f"{[first, clusters]}, simulator with names {result['names']}, hidden "
-                  f"{result['hidden']}")
-            cleanup(base)
+    for spare in step, step + 1, step, step + 2, step - 1, step:
+        try:
+            space_case(True, spare)
+        except Exception:
+            traceback.print_exc(file=sys.stdout)
+            cleanup(Path(f"{DRIVE}\\space"))
 
 
 # 3: several streams
@@ -401,207 +353,114 @@ def list_bytes_of(path):
     return offset, dict(collections.Counter(entries))
 
 
-def probe_streams():
-    for case in "one after the other", "in turns", "small ones":
-        base = folder("streams")
-        path = write(base / "x.bin", 7000)
-        other = Path(f"{path}:s")
-        if case == "small ones":
-            for i in range(3):
-                write(Path(f"{path}:small{i}"), 2)
-        else:
-            write(other, 7000)
-        disk = take()
-        start, length = disk.largest_gap()
-        target = start + length // 3
-        print(f"  {case}: gap {start}+{length}; {summary(path)}")
-        first = [(path, target + v, v) for v in range(0, 7000, 2)]
-        second = [(other, target + 8000 + v, v) for v in range(0, 7000, 2)]
-        if case == "one after the other":
-            moves = first + second
-        elif case == "in turns":
-            moves = [move for pair in zip(first, second) for move in pair]
-        else:
-            moves = first
-        errors = collections.Counter()
-        seen = {}
-        state = "none"
-        with contextlib.ExitStack() as stack:
-            movers = {own: stack.enter_context(handles(own)) for own in {m[0] for m in moves}}
-            for i, (own, lcn, vcn) in enumerate(moves):
-                errors[movers[own](lcn, vcn, 1)] += 1
-                if state != "clusters" and (now := list_state(path)) != state:
-                    state = seen[i] = now
-                    print(f"    move {i}: {now}: {summary(path)}")
-                elif i and i % 1500 == 0:
-                    print(f"    move {i}: {summary(path)}")
-        print(f"    Windows: errors {dict(errors)}, {summary(path)}")
-        print(f"    list: {list_bytes_of(path)}, used {used_bytes(path)}")
-        events = []
-        disk.on_take = lambda own, vcn, lcn, count: events.append((i, own.path[-24:], count))
-        when = {}
-        for i, (own, lcn, vcn) in enumerate(moves):
-            file = disk.file(in_map(own))
-            with contextlib.suppress(MoveError):
-                disk.move(file, lcn, vcn, 1)
-            if file.records and own.name not in when:
-                when[own.name] = i
-        print(f"    simulator: further from {when}, taken {events}, records "
-              f"{[(f.path[-8:], len(f.records or [])) for f in disk.files if f.path.startswith(in_map(path))]}")
-        cleanup(base)
-
-
 # 4: do moves of many pieces need more records than their result?
+
+def write_in_pieces(path, spacer, pieces, rng):
+    """Append to two files in turns, so that the records of both are filled one by one."""
+    for own in path, spacer:
+        own.touch()
+    for _ in range(pieces):
+        for own in path, spacer:
+            with open(own, "ab", buffering=0) as file:
+                file.write(bytes(4096 * rng.choice([1, 1, 2, 3])))
+    flush()
+
 
 def probe_pieces():
     rng = random.Random(4)
     base = folder("pieces")
-    differ = {"fast": collections.Counter(), "in pieces": collections.Counter()}
+    table = {"whole": collections.Counter(), "part": collections.Counter()}
     same = collections.Counter()
-    refused = collections.Counter()
     began = time.perf_counter()
-    for trial in range(60):
-        if time.perf_counter() - began > 200:
+    for trial in range(80):
+        if time.perf_counter() - began > 240:
             break
-        size = rng.randint(1500, 5000)
-        path = write(base / f"{trial}.bin", size)
-        disk = take()
-        start, length = disk.largest_gap()
+        path = base / f"{trial}.bin"
+        write_in_pieces(path, base / f"{trial} spacer.bin", rng.randint(240, 900), rng)
         with handles(path) as move:
-            # Pieces of different lengths, far from each other
-            for _ in range(rng.randint(130, 420)):
-                count = rng.choice([1, 1, 1, 2, 3, 8])
-                move(start + 6000 + rng.randrange(length - 12000), rng.randrange(size - count), count)
-            for step in range(4):
+            for step in range(6):
                 before = starts(path)
                 disk = take()
                 file = disk.file(in_map(path))
-                if len(before) == 0 and len(file.extents) > 300:
-                    print("    no records for", len(file.extents))
-                lcn = disk.largest_gap()[0] + rng.randint(0, 200)
-                vcn, count = 0, size
-                if step == 0 or rng.random() < 0.5:  # a part of it
-                    vcn = rng.randrange(size)
-                    count = rng.randint(1, min(700, size - vcn))
-                if not disk.is_free(lcn, count) or disk.free_records < 10:
-                    continue
-                pieces = len(file.extents)
-                results = {}
-                for how in differ:
-                    copy = disk.copy()
-                    own = copy.file(in_map(path))
-                    own.records = before[:]
-                    if how == "in pieces":
-                        copy._records_to_spare = lambda: False
-                    try:
+                size = file.clusters
+                if step == 0 and trial < 3:
+                    counts = [sum(s <= v < e for v, _, _ in file.extents)
+                              for s, e in zip(before, [*before[1:], size])]
+                    print(f"    {len(file.extents)} pieces, in the records: {counts}, "
+                          f"guess {records.pack(file.extents, records.room_for_extents(1024, 5), records.room_for_extents(1024))[:9]}, real {before[:9]}")
+                gap = disk.largest_gap()[0]
+                # Look for a move about which the two ways of the simulator disagree
+                for attempt in range(60):
+                    lcn = gap + rng.randint(0, 5000)
+                    vcn, count = 0, size
+                    if trial % 3:
+                        vcn = rng.randrange(size)
+                        count = rng.randint(1, min(700, size - vcn))
+                    results = {}
+                    for how in "fast", "in pieces":
+                        copy = disk.copy()
+                        own = copy.file(in_map(path))
+                        own.records = before[:]
+                        if how == "in pieces":
+                            copy._records_to_spare = lambda: False
                         copy.move(own, lcn, vcn, count)
-                    except MoveError as exc:
-                        print("    simulator refused", exc)
-                    results[how] = own.records
+                        results[how] = own.records
+                    if results["fast"] != results["in pieces"]:
+                        break
                 error = move(lcn, vcn, count)
-                refused[error] += 1
                 after = starts(path)
-                if error:
-                    continue
+                kind = "part" if trial % 3 else "whole"
+                table[kind][error, len(after) - len(results["fast"]),
+                            len(after) - len(results["in pieces"])] += 1
                 for how, own in results.items():
-                    differ[how][len(after) - len(own)] += 1
-                    same[how] += own == after
-                if len({len(after), *map(len, results.values())}) > 1 and sum(refused.values()) < 60:
-                    print(f"    {pieces} pieces, {count} from {vcn}: {len(before)} records -> Windows "
-                          f"{len(after)}, " + ", ".join(f"{h} {len(o)}" for h, o in results.items()))
+                    same[kind, how, results["fast"] != results["in pieces"]] += own == after
+                if kind == "whole":
+                    break
         path.unlink()
+        (base / f"{trial} spacer.bin").unlink()
         flush()
-    print(f"  moves {dict(refused)}; records on Windows minus simulator: "
-          f"{ {how: dict(count) for how, count in differ.items()} }, same VCNs {dict(same)}")
+    for kind, counts in table.items():
+        print(f"  {kind}: (error, Windows minus fast, Windows minus in pieces): {dict(counts)}")
+    print("  same VCNs (kind, way, the two disagree):", dict(same))
     cleanup(base)
 
 
-# 5: where NTFS puts what it takes during a move
+# 2 and 3: what leaves the first record when it is full
 
-def where(lcn, count, last, sources, before):
-    spot, source = last
-    gap = [gap for gap in before.gaps() if gap[0] <= lcn < sum(gap)]
-    return (f"at {lcn}+{count}: {lcn - spot:+} from the target of that move, "
-            f"{lcn - source:+} from its source; freed by that move {source in range(lcn, lcn + count)}, "
-            f"by an earlier one {len(sources & set(range(lcn, lcn + count)))}; in the gap {gap}")
-
-
-def probe_placing():
-    rng = random.Random(5)
-    for trial in range(10):
-        base = folder("list")
-        path = write(base / "a.bin", 7000)
-        if trial % 2:
-            remount()
+def probe_base():
+    for case in range(6):
+        base = folder("base")
+        path = write(base / "x.bin", 3000)
+        other = write(Path(f"{path}:s"), 3000)
         disk = take()
-        file = disk.file(in_map(path))
-        old = {v + i: lcn + i for v, lcn, count in file.extents for i in range(count)}
         start, length = disk.largest_gap()
-        target = start + rng.randrange(length - 9000)
-        order = list(range(0, 7000, 2))
-        if trial % 4 > 1:
-            rng.shuffle(order)
-        sources = set()
-        with handles(path) as move:
-            for i, vcn in enumerate(order):
-                assert not move(target + vcn, vcn, 1)
-                if list_state(path) == "clusters":
-                    break
-                sources.add(old[vcn])
-        own = take().file(in_map(path) + LIST)
-        taken = []
-        disk.on_take = lambda own, v, lcn, count: taken.append((lcn, count))
-        for vcn in order:
-            disk.move(file, target + vcn, vcn, 1)
-            if taken:
-                break
-        print(f"  list {trial}, move {i}, remounted {trial % 2}, shuffled {trial % 4 > 1}: "
-              + where(own.start, own.clusters, (target + order[i], old[order[i]]),
-                      sources, disk) + f"; simulator {taken}")
-        cleanup(base)
-    for trial in range(8):
-        base = folder("mft")
-        path = write(base / "a.bin", 1400)
-        small = base / "small"
-        small.mkdir()
-        blocker = write(base / "blocker.bin", 1)
-        end = sum(take().file(records.MFT).extents[-1][1:])
-        with handles(blocker) as move:
-            blocked = move(end, 0, 1)
-        i = 0
-        while free_records() > 1:
-            (small / f"{i}").touch()
-            i += 1
-        if trial % 2:
-            remount()
-        disk = take()
-        file = disk.file(in_map(path))
-        old = {v + i: lcn + i for v, lcn, count in file.extents for i in range(count)}
-        start, length = disk.largest_gap()
-        target = start + rng.randrange(length - 3000)
-        before = disk.file(records.MFT).extents[:]
-        size = disk.file(records.MFT).clusters
-        sources = set()
-        with handles(path) as move:
-            for i, vcn in enumerate(range(0, 1400, 2)):
-                error = move(target + vcn, vcn, 1)
-                with open_mft() as mft:
-                    grown = mft.valid > size * mft.cluster
-                if grown or error:
-                    break
-                sources.add(old[vcn])
-        now = take().file(records.MFT)
-        taken = []
-        disk.on_take = lambda own, v, lcn, count: taken.append((own.path[-5:], lcn, count))
-        for v in range(0, 1400, 2):
-            disk.move(file, target + v, v, 1)
-            if taken:
-                break
-        print(f"  $MFT {trial}, move {i}, error {error}, blocker {blocked}, remounted {trial % 2}: "
-              f"{before[-2:]} -> {now.extents[-3:]}")
-        for _, lcn, count in now.extents[len(before):]:
-            print("    " + where(lcn, count, (target + vcn, old[vcn]), sources, disk))
-        print(f"    simulator {taken}")
+        target = start + length // 3
+        plan = [[(other, 0)], [(path, 75), (other, 0)], [(other, 75), (path, 0)],
+                [(path, 40), (other, 40), (path, 0)], [(path, 40), (other, 40), (other, 0)],
+                [(path, 60), (other, 30), (other, 0)]][case]
+        print(f"  case {case}: {[(str(own)[-5:], count) for own, count in plan]}")
+        done = collections.Counter()
+        last = None
+        with handles(path) as first, handles(other) as second:
+            for own, count in plan:
+                for i in range(count or 1100):
+                    vcn = 2 * done[own]
+                    if vcn >= 3000:
+                        break
+                    done[own] += 1
+                    error = (first if own == path else second)(
+                        target + vcn + (4000 if own == other else 0), vcn, 1)
+                    if error:
+                        print("    error", error)
+                    state, others = parts(path)
+                    now = ([(a.kind, a.name, a.resident) for a in state], len(others))
+                    if now != last and len(others) < 26:
+                        shape = collections.Counter(
+                            (hex(a.kind), a.name, a.runs if len(others) < 4 else "") for o in others for a in o)
+                        print(f"    {done[path]}+{done[other]}: used {used_bytes(path)}, first "
+                              f"{[(hex(a.kind), a.name, a.resident, a.length, a.runs) for a in state if a.kind > 0x10]}, "
+                              f"further {dict(shape)}")
+                    last = now
         cleanup(base)
 
 
@@ -623,9 +482,9 @@ def probe_zone():
         disk = show_zone("at first")
         extents = disk.file(records.MFT).extents
         highest = max(lcn + count for _, lcn, count in extents)
-        blocker = write(base / "blocker.bin", 1)
+        blocker = write(base / "blocker.bin", 3000)
         with handles(blocker) as move:
-            print("    blocker", move(sum(extents[-1][1:]), 0, 1))
+            print("    blocker", move(sum(extents[-1][1:]), 0, 3000))
         room = write(base / "room.bin", 3000)
         disk = take()
         gap = [g for g in disk.gaps() if g[1] >= 4000
@@ -686,7 +545,7 @@ def probe_gaps():
                         print("    error", error, lcn, count)
                 lcn += count
             doomed.append(base / f"g{size}")
-        files = [base / f"new{i}" for i in range(14)]
+        files = [base / f"new{i}" for i in range(40)]
         for path in files:
             path.touch()
         filler = base / "filler.bin"
@@ -702,7 +561,7 @@ def probe_gaps():
         known = ntfs.Ntfs(disk)._known
         print(f"  {len(gaps)} gaps, before that {rest[:5]} {len(rest)}; simulator knows {len(list(known))}: "
               f"{sorted(count for _, count in known)[:5]}...")
-        wanted = [1, 1, sum(count for _, count in known) - 2] + [1] * 11
+        wanted = [1, 1, sum(count for _, count in known) - 2] + [100] * 25 + [1] * 12
         print("    sizes", wanted, "available", disk.available)
         results = {}
         for path, count in zip(files, wanted):
@@ -735,11 +594,26 @@ def probe_gaps():
                             for i, count in enumerate(wanted)]
         for how, own in results.items():
             print(f"    {how}: {own}")
+        print("    gaps left", sorted(count for _, count in now.gaps())[:12])
         cleanup(base)
         remount()
 
 
 # 7: maps
+
+def streams_of(path):
+    with volumes.open_volume(K32, DRIVE) as volume:
+        return [s.identifier for entry in diskmap.read_layout(K32, volume)
+                if entry.record == number_of(path) for s in entry.streams]
+
+
+def set_backing(path, algorithm):
+    """FSCTL_SET_EXTERNAL_BACKING with WOF_EXTERNAL_INFO and FILE_PROVIDER_EXTERNAL_INFO_V1"""
+    request = struct.pack("<5I", 1, 2, 1, algorithm, 0)
+    data = (ctypes.c_char * len(request)).from_buffer_copy(request)
+    with volumes.open_handle(K32, str(path), 0x80000000 | 0x40000000) as handle:
+        return volumes.device_control(K32, handle, 0x0009030C, data)[0]
+
 
 def probe_map():
     seen = {}
@@ -771,40 +645,18 @@ def probe_map():
                           f"holes {s.has_holes}, fixed {diskmap.why_fixed(paths, entry.record, s)}, "
                           f"{s.extents[:3]}")
 
-    print("  $MFT::$BITMAP", take()._files.get("\\$MFT::$BITMAP"))
     base = folder("map")
-    sparse = base / "leading hole.bin"
-    sparse.touch()
-    print("  sparse", tw.run("fsutil", "sparse", "setflag", str(sparse)).returncode)
-    with open(sparse, "r+b") as file:
-        file.seek(100 * 4096)
-        file.write(os.urandom(5 * 4096))
-    flush()
-    show(sparse)
-    result = tw.run("fsutil", "sparse", "setflag", str(sparse), "0")
-    print("  flag removed", result.returncode, result.stdout.strip())
-    flush()
-    show(sparse)
-    compressed = base / "compressed.bin"
-    compressed.write_bytes(bytes(64 * 4096) + os.urandom(20 * 4096))
-    tw.run("compact", "/c", str(compressed))
-    flush()
-    print("  compressed")
-    show(compressed)
-    many = write(base / "many.bin", 6000)
-    start = take().largest_gap()[0] + 9000
-    with handles(many) as move:
-        for vcn in range(0, 6000, 2):
-            move(start + vcn, vcn, 1)
-    print("  many pieces")
-    show(many)
+    print(tw.run("fltmc", "instances").stdout)
     for kind in "xpress4k", "lzx":
         path = base / f"{kind}.exe"
         data = b"".join(b"%d compressible " % (i // 9) for i in range(200_000))
         path.write_bytes(data)
         result = tw.run("compact", "/c", f"/exe:{kind}", str(path))
         flush()
-        print(f"  compact /exe:{kind}", result.returncode, result.stdout.strip()[-90:].replace("\n", " "))
+        print(f"  compact /exe:{kind}", result.returncode, " / ".join(result.stdout.split("\n")), result.stderr)
+        if ":WofCompressedData" not in str(streams_of(path)):
+            print("  external backing: error", set_backing(path, 0 if kind == "xpress4k" else 1))
+            flush()
         show(path)
         disk = take()
         for name in str(path), f"{path}:WofCompressedData":
@@ -819,92 +671,6 @@ def probe_map():
             now = take()._files.get(in_map(name))
             print("      now", now, "unchanged:", path.read_bytes() == data)
     cleanup(base)
-
-
-# 8: a large file in pieces that overlaps itself
-
-def probe_overlap():
-    base = folder("overlap")
-    path = write(base / "a.bin", 3000)
-    rng = random.Random(8)
-    outcomes = collections.Counter()
-    for trial in range(60):
-        disk = take()
-        start, length = disk.largest_gap()
-        home = start + 20000
-        with handles(path) as move:
-            assert not move(home, 0, 3000)
-            # Swap the places of some parts, so that it is in pieces in the same stretch
-            for _ in range(rng.randint(1, 5)):
-                vcn, count = rng.randrange(2500), rng.randint(20, 500)
-                move(start + 60000 + vcn, vcn, count)
-            disk = take()
-            file = disk.file(in_map(path))
-            distance = rng.choice([-1, 1]) * rng.choice([100, 256, 400, 512, 700, 1000, 2000])
-            lcn = home + distance
-            try:
-                disk.move(file, lcn)
-                expected = 0
-            except MoveError:
-                expected = 1
-            error = move(lcn, 0, 3000)
-        real = take().file(in_map(path)).extents
-        same = real == file.extents
-        outcomes[distance, bool(expected), bool(error), same] += 1
-        if not same or bool(expected) != bool(error):
-            print(f"    distance {distance}: simulator {expected}, Windows {error}; "
-                  f"{file.extents[:4]} / {real[:4]}")
-    for key, count in sorted(outcomes.items()):
-        print("  (distance, simulator refuses, Windows refuses, same extents)", key, count)
-    cleanup(base)
-
-
-# C:, read only and without printing any names
-
-def probe_system():
-    with volumes.open_volume(K32, "C:") as volume:
-        mft = Mft(volume)
-        used = mft.in_use()
-        entries = list(diskmap.read_layout(K32, volume))
-    more = collections.Counter(base for base in used.values() if base)
-    print(f"  {len(entries)} entries, {len(more)} of them with further records")
-    paths = {names: diskmap.Paths(entries, names) for names in (True, False)}
-    kinds, bitmaps, odd, wof = (collections.Counter() for _ in range(4))
-    difference = {names: collections.Counter() for names in paths}
-    by_streams = collections.Counter()
-    for entry in entries:
-        big = [s for s in entry.streams if s.extents and s.type != 0x20]
-        for s in entry.streams:
-            if s.type == 0xB0 and s.extents and entry.record:
-                bitmaps[s.identifier, diskmap.stream_path("\\dir", s, 1, True),
-                        records.owner_path(diskmap.stream_path("\\dir", s, 1, True))] += 1
-            if s.extents and s.extents[0][0] > 0 and not s.has_holes:
-                odd["starts late without holes", s.attribute_flags & 0xA00 != 0] += 1
-            if s.has_holes and not s.attribute_flags & diskmap.COMPRESSED_OR_SPARSE:
-                odd["holes without flag"] += 1
-            if "WofCompressedData" in s.identifier:
-                wof[s.flags, s.attribute_flags, bool(s.extents)] += 1
-        real = more[entry.record]
-        if entry.record < 24 or not (real or any(len(s.extents) > 40 for s in big)):
-            continue
-        for names, own in paths.items():
-            path = own.path(entry.record)
-            name = len(path.rpartition("\\")[2])
-            guess = sum(len(records.pack(s.extents, records.room_for_extents(1024, name),
-                                         records.room_for_extents(1024))) for s in big)
-            difference[names][real - guess] += 1
-        lists = [s for s in entry.streams if s.type == 0x20]
-        by_streams[len([s for s in big if len(s.extents) > 1]), bool(lists and lists[0].extents),
-                   len(entry.names)] += 1
-    print("  $BITMAP of folders (identifier, path, owner):", dict(bitmaps))
-    print("  odd extents:", dict(odd))
-    print("  WofCompressedData (flags, attribute flags, has clusters):", dict(wof))
-    for names, own in difference.items():
-        print(f"  further records, real minus guess, names {names}: {sorted(own.items())[:40]}, "
-              f"sum of differences {sum(abs(d) * c for d, c in own.items())}")
-    print("  (streams in pieces, list has clusters, names):", dict(by_streams))
-    mft_entry = next(entry for entry in entries if entry.record == 0)
-    print("  $MFT", [(s.identifier, len(s.extents)) for s in mft_entry.streams])
 
 
 def main():

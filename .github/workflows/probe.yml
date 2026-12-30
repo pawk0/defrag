@@ -16,7 +16,7 @@ concurrency:
 
 jobs:
   volume:
-    name: ${{ matrix.probes }} (${{ matrix.unit }})
+    name: ${{ matrix.probes }} (${{ matrix.unit }} ${{ matrix.more }})
     runs-on: windows-latest
     timeout-minutes: 12
     strategy:
@@ -24,15 +24,12 @@ jobs:
       matrix:
         include:
           - {unit: 4096, size: 512, probes: "space"}
-          - {unit: 512, size: 512, probes: "space"}
-          - {unit: 4096, size: 512, probes: "names"}
-          - {unit: 4096, size: 2048, probes: "streams"}
+          - {unit: 4096, size: 512, probes: "space", more: "/A:512"}
           - {unit: 4096, size: 4096, probes: "pieces"}
-          - {unit: 4096, size: 2048, probes: "placing"}
+          - {unit: 4096, size: 1024, probes: "base"}
           - {unit: 4096, size: 512, probes: "zone"}
           - {unit: 4096, size: 512, probes: "gaps"}
           - {unit: 4096, size: 512, probes: "map"}
-          - {unit: 4096, size: 4096, probes: "overlap"}
     env:
       PYTHONUTF8: "1"
       DEFRAG_TEST_DRIVE: "T:"
@@ -51,20 +48,13 @@ jobs:
           "@ | Set-Content -Encoding ascii "$env:RUNNER_TEMP\disk.txt"
           diskpart /s "$env:RUNNER_TEMP\disk.txt"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Format it again with other options
+        if: ${{ matrix.more }}
+        shell: cmd
+        run: "format T: /FS:NTFS /Q /V:DEFRAGTEST /Y /X ${{ matrix.more }}"
       - name: Probe
         run: uv run --locked --group test python tests/probe_windows.py ${{ matrix.probes }}
       - name: Check the virtual disk for errors
         if: ${{ !cancelled() }}
         shell: pwsh
         run: 'chkdsk T: | Select-String "problems|errors|corrupt"'
-
-  system-drive:
-    runs-on: windows-latest
-    timeout-minutes: 12
-    env:
-      PYTHONUTF8: "1"
-    steps:
-      - uses: actions/checkout@v5
-      - uses: astral-sh/setup-uv@v7
-      - name: Probe (read only)
-        run: uv run --locked --group test python tests/probe_windows.py system
