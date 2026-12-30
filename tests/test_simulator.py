@@ -1,0 +1,622 @@
+"""Tests the simulator, the algorithms and the parts of diskmap.py that need no Windows."""
+
+import csv
+import gzip
+import io
+import random
+import struct
+from types import SimpleNamespace
+
+import pytest
+
+import diskmap
+import simulate
+from simulator.disk import Disk, DiskError, File, MoveError
+from simulator.drawing import draw, overview, parse_drawing
+from simulator.drives import DRIVES, Clock, Drive, reading_time
+from simulator.generate import PROFILES, make_disk, make_puzzle
+from simulator.maps import MapError, read_map, write_map
+from simulator.runs import Gaps
+from simulator.trial import (
+    check_puzzle,
+    clusters_of,
+    find_damage,
+    measure,
+    replay,
+    run_trial,
+)
+
+HDD = DRIVES["hdd"]
+
+
+def try_out(run, drawing):
+    """Run a function as an algorithm on a drawing."""
+    disk = parse_drawing(drawing)
+    return run_trial(SimpleNamespace(run=run), disk, measure(disk, HDD), HDD)
+
+
+# Runs
+
+def test_gaps_like_a_simple_list(monkeypatch):
+    monkeypatch.setattr(Gaps, "BLOCK", 4)  # to have many blocks
+    rng = random.Random(0)
+    simple = {}
+    gaps = Gaps([])
+    for _ in range(5000):
+        if simple and rng.random() < 0.48:
+            start = rng.choice(list(simple))
+            del simple[start]
+            gaps.remove(start)
+        else:
+            start, length = rng.randrange(1000), rng.randint(1, 9)
+            if start in simple:
+                continue
+            simple[start] = length
+            gaps.add(start, length)
+        runs = sorted(simple.items())
+        assert list(gaps) == runs
+        assert len(gaps) == len(runs)
+        lcn, length = rng.randrange(1000), rng.randint(0, 10)
+        assert gaps.last_until(lcn) == max((run for run in runs if run[0] <= lcn), default=None)
+        assert gaps.first_from(lcn, length) == next(
+            (run for run in runs if run[0] >= lcn and run[1] >= length), None)
+        by_length = sorted(runs, key=lambda run: (run[1], run[0]))
+        assert gaps.best_fit(length) == next((r for r in by_length if r[1] >= length), None)
+        longest = gaps.longest()
+        assert (longest[1] if longest else 0) == max(simple.values(), default=0)
+
+
+# Disk
+
+def test_looking_around():
+    disk = parse_drawing("AA..B...#.")
+    assert disk.free == 6
+    assert disk.gaps() == [(2, 2), (5, 3), (9, 1)]
+    assert disk.first_gap() == (2, 2)
+    assert disk.first_gap(3) == (5, 3)
+    assert disk.first_gap(1, 3) == (3, 1)
+    assert disk.first_gap(2, 3) == (5, 3)
+    assert disk.first_gap(4) is None
+    assert disk.best_gap(1) == (9, 1)
+    assert disk.best_gap(4) is None
+    assert disk.largest_gap() == (5, 3)
+    assert disk.is_free(6, 2)
+    assert not disk.is_free(6, 3)
+    assert not disk.is_free(0, 1)
+    assert disk.next_extent(1) == (disk.file("\\A"), 0, 0, 2)
+    assert disk.next_extent(2) == (disk.file("\\B"), 0, 4, 1)
+    assert disk.next_extent(9) is None
+
+
+@pytest.mark.parametrize(("before", "move", "after", "extents"), [
+    ("AAA...", (3,), "...AAA", [(0, 3, 3)]),
+    # Part of a file: at its start, end and in the middle
+    ("AAAA..", (4, 0, 1), ".AAAA.", [(0, 4, 1), (1, 1, 3)]),
+    ("AAAA..", (5, 3, 1), "AAA..A", [(0, 0, 3), (3, 5, 1)]),
+    ("AAAA..", (4, 1, 2), "A..AAA", [(0, 0, 1), (1, 4, 2), (3, 3, 1)]),
+    # Several pieces at once, which join
+    ("A.A.A...", (5,), ".....AAA", [(0, 5, 3)]),
+    ("AABAA...", (5, 1, 2), "A.B.AAA.", [(0, 0, 1), (1, 5, 2), (3, 4, 1)]),
+    # Back to where the rest of the file is
+    ("AA.BA", (2, 2, 1), "AAAB.", [(0, 0, 3)]),
+    ("A.BA.", (1, 1, 1), "AAB..", [(0, 0, 2)]),
+    (".BAA.", (0, 0, 1), "AB.A.", [(0, 0, 1), (1, 3, 1)]),
+])
+def test_move(before, move, after, extents):
+    disk = parse_drawing(before)
+    file = disk.file("\\A")
+    disk.move(file, *move)
+    assert draw(disk) == after
+    assert file.extents == extents
+    assert disk.gaps() == parse_drawing(after).gaps()
+
+
+@pytest.mark.parametrize(("move", "message"), [
+    (("A", 4), "not all free"),
+    (("A", 1), "not all free"),  # overlaps itself
+    (("A", 3), "not all free"),  # only the first cluster is free
+    (("A", 8), "not all free"),  # past the end of the disk
+    (("A", -1), "not all free"),
+    (("A", 7, 1, 2), "has 2 clusters"),
+    (("A", 7, 0, 0), "has 2 clusters"),
+    (("A", 7, -1, 1), "has 2 clusters"),
+    (("#", 7), "cannot be moved: marked #"),
+])
+def test_move_is_refused(move, message):
+    disk = parse_drawing("AA..B#...")
+    name, *rest = move
+    with pytest.raises(MoveError, match=message):
+        disk.move(disk.file(f"\\{name}"), *rest)
+    assert draw(disk) == "AA..B#..."
+
+
+def test_move_of_a_file_from_another_disk_is_refused():
+    disk = parse_drawing("A.")
+    with pytest.raises(MoveError, match="not a file on this disk"):
+        disk.copy().move(disk.file("\\A"), 1)
+
+
+def test_random_moves_match_moving_single_clusters():
+    rng = random.Random(0)
+    for number in range(150):
+        original = make_puzzle(number)
+        disk = original.copy()
+        files = [file for file in disk.files if file.movable]
+        moves = []
+        disk.on_move = lambda file, *move, moves=moves: moves.append((file.path, *move))
+        for _ in range(60 if files and disk.free else 0):
+            file = rng.choice(files)
+            start, length = rng.choice(disk.gaps())
+            vcn = rng.randrange(file.clusters)
+            count = rng.randint(1, min(file.clusters - vcn, length))
+            disk.move(file, start + rng.randint(0, length - count), vcn, count)
+            assert find_damage(original, disk) is None
+        assert replay(original, moves) == clusters_of(disk)
+
+
+@pytest.mark.parametrize(("files", "message"), [
+    ([File("\\a", [(0, 0, 5)]), File("\\b", [(0, 4, 1)])], r"cluster 4 belongs to both \\a and \\b"),
+    ([File("\\a", [(0, 8, 3)])], "not on a volume with 10 clusters"),
+    ([File("\\a", [(0, 0, 1)]), File("\\a", [(0, 1, 1)])], "two files called"),
+    ([File("\\a", [])], "no clusters"),
+])
+def test_impossible_disks(files, message):
+    with pytest.raises(DiskError, match=message):
+        Disk(10, files)
+
+
+def test_files_written_by_programs():
+    disk = Disk(100, [File("\\fixed", [(0, 20, 1), (1, 50, 1)], "in the way")])
+    file = disk.create("\\a", 18)  # the smallest gap that is large enough
+    assert file.extents == [(0, 0, 18)]
+    disk.extend(file, 12)  # what fits directly behind it, then elsewhere
+    assert file.extents == [(0, 0, 20), (20, 21, 10)]
+    disk.extend(file, 60)  # in several pieces if nothing else is left
+    assert file.extents == [(0, 0, 20), (20, 21, 29), (49, 51, 41)]
+    assert file.clusters == 90
+    assert disk.free == 8
+    with pytest.raises(DiskError, match="with 8 free"):
+        disk.extend(file, 9)
+    disk.delete(file)
+    assert disk.gaps() == [(0, 20), (21, 29), (51, 49)]
+    assert disk.next_extent(0) == (disk.file("\\fixed"), 0, 20, 1)
+
+
+def test_fragments():
+    # Windows can list a file in several extents that follow each other.
+    assert File("\\a", [(0, 5, 2), (2, 7, 3)]).extents == [(0, 5, 5)]
+    assert File("\\a", [(0, 5, 2), (2, 8, 3)]).fragments == 2
+    # The hole in a sparse file takes no space, so the parts can still be together.
+    assert File("\\a", [(0, 5, 2), (10, 7, 3)]).fragments == 1
+
+
+# Algorithms
+
+@pytest.mark.parametrize("name", simulate.algorithm_names())
+def test_algorithms_make_no_mistakes(name):
+    algorithm = simulate.load_algorithm(name)
+    for number in range(400):
+        _, trial = check_puzzle(algorithm, number, HDD)
+        assert trial.problem is None, number
+
+
+@pytest.mark.parametrize(("name", "before", "after"), [
+    # A goes to the smallest gap that is large enough and B to where A was.
+    ("defragment", "A.A...B..B", "BB.....AA."),
+    ("defragment", "ABAB", "ABAB"),
+    ("fill_gaps", "A..B.CC", "ACCB..."),
+    ("compact", "A..BB.#C.D", "ABBCD.#..."),
+    ("compact", "AAA.BBBB.C", "AAABBBBC.."),
+    ("compact", "ABABABABA.", "AAAAABBBB."),
+    ("compact", ".A#BB", "A.#BB"),
+    ("by_folder", "CC.AB.B", "ABBCC.."),
+    ("by_folder", "BBBBBAAAA.", "AAAABBBBB."),  # with one free cluster
+    ("by_folder", "BB#A", "BB#A"),  # already full
+])
+def test_what_algorithms_do(name, before, after):
+    disk = parse_drawing(before)
+    simulate.load_algorithm(name).run(disk)
+    assert draw(disk) == after
+
+
+@pytest.mark.parametrize("name", ["compact", "by_folder"])
+def test_arranging_again_changes_nothing(name):
+    algorithm = simulate.load_algorithm(name)
+    disk = make_disk(PROFILES["busy"], 2 ** 30)
+    algorithm.run(disk)
+    assert len(disk.gaps()) == 1
+    assert run_trial(algorithm, disk, measure(disk, HDD), HDD).moves == 0
+
+
+def test_mistakes_are_found():
+    def endless(disk):
+        while True:
+            disk.move(disk.file("\\A"), 1)
+            disk.move(disk.file("\\A"), 0)
+
+    def cut_off(disk):
+        disk.file("\\B").extents[:] = [(0, 3, 1)]
+
+    def replace(disk):
+        disk.delete(disk.file("\\B"))
+
+    def move_fixed(disk):
+        disk.file("\\#").fixed = None
+        disk.move(disk.file("\\#"), 1)
+
+    drawing = "A..BB.#"
+    for run, message in [
+        (lambda disk: disk.move(disk.file("\\A"), 3), r"not all free \(test_simulator.py line \d+\)"),
+        (lambda disk: disk.move(disk.file("\\B"), 1, 1, 1), "in 1 more pieces than before"),
+        (lambda disk: {}["oops"], "KeyError: 'oops'"),
+        (endless, "still went on"),
+        (cut_off, "no longer complete"),
+        (replace, "not the same files"),
+        (move_fixed, "is no longer where it was"),
+    ]:
+        problem = try_out(run, drawing).problem
+        assert problem
+        assert pytest.raises(AssertionError, match=message).matches(AssertionError(problem)), problem
+
+
+def test_replay_refuses_moves_onto_other_files():
+    disk = parse_drawing("AAB.")
+    with pytest.raises(DiskError, match="Windows would refuse"):
+        replay(disk, [("\\A", 0, [(0, 2)], 2)])
+    with pytest.raises(DiskError, match="Windows would refuse"):
+        replay(disk, [("\\A", 0, [(1, 1)], 3)])
+
+
+def test_measure():
+    layout = measure(parse_drawing("ABAB..C.#.#"), HDD)
+    assert (layout.files, layout.fragmented, layout.extra_pieces) == (3, 2, 2)
+    assert (layout.gaps, layout.largest_gap) == (3, 2)
+
+
+# Drives
+
+def test_clock():
+    # 1 cluster per second, seeks from 10 to 110 seconds
+    drive = Drive(4096, 4096, 10, 110, 1000, buffer=2 * 4096)
+    clock = Clock(drive, parse_drawing("." * 100))
+    clock.access(0, 5)
+    assert clock.seconds == 5
+    clock.access(5, 5)  # goes on without a delay
+    assert clock.seconds == 10
+    clock.access(12, 1)  # faster to wait for it than to seek
+    assert clock.seconds == 13
+    clock.access(9, 1)  # back by 4% of the disk
+    assert clock.seconds == pytest.approx(13 + 10 + 100 * 0.2 + 1)
+
+    clock = Clock(drive, parse_drawing("." * 100))
+    clock.move(None, 0, [(0, 3)], 66)
+    # Reads 2, goes 64 further on, writes 2, comes back by 66 and does the same again.
+    forward, back = min(10 + 100 * 0.8, 64), 10 + 100 * 0.66 ** 0.5
+    assert clock.seconds == pytest.approx(6 + 2 * forward + back + 1000)
+
+
+def test_reading_time():
+    together = parse_drawing("AABBCC" + "." * 500)
+    apart = parse_drawing("AA" + "." * 250 + "BB" + "." * 250 + "CC")
+    fragmented = parse_drawing("ABCABC" + "." * 500)
+    for drive in DRIVES.values():
+        assert reading_time(drive, together) < reading_time(drive, fragmented)
+        assert reading_time(drive, together) < reading_time(drive, apart)
+
+
+# Drawings and made-up disks
+
+def test_drawings():
+    drawing = "AB..#aA0##."
+    disk = parse_drawing(drawing)
+    assert draw(disk) == drawing
+    assert disk.file("\\A").extents == [(0, 0, 1), (1, 6, 1)]
+    assert not disk.file("\\#").movable
+    for bad in ("", "A B", "A-"):
+        with pytest.raises(ValueError, match="not a drawing"):
+            parse_drawing(bad)
+
+
+def test_overview():
+    assert overview(parse_drawing("AABCB.##"), width=4) == ["==%=", "%.##"]
+    assert overview(parse_drawing("AAAB....###."), width=3, height=1) == ["=.#"]
+    disk = make_disk(PROFILES["system"], 2 ** 28)
+    lines = overview(disk, 50, 7)
+    assert [len(line) for line in lines] == [50] * 7
+
+
+@pytest.mark.parametrize("profile", PROFILES.values(), ids=PROFILES)
+def test_made_up_disks(profile):
+    disk = make_disk(profile, 2 ** 31, seed=1)
+    assert disk.copy().gaps() == disk.gaps()
+    assert 1 - disk.free / disk.clusters == pytest.approx(profile.full, abs=0.02)
+    assert any(file.fragments > 1 for file in disk.files)
+    assert any(not file.movable for file in disk.files)
+
+    def extents(disk):
+        return {file.path: file.extents for file in disk.files}
+
+    assert extents(make_disk(profile, 2 ** 31, seed=1)) == extents(disk)
+    assert extents(make_disk(profile, 2 ** 31, seed=2)) != extents(disk)
+
+
+def test_puzzles_are_varied():
+    drawings = [draw(make_puzzle(number)) for number in range(300)]
+    assert any("." not in drawing for drawing in drawings)
+    assert any("#" in drawing for drawing in drawings)
+    assert max(map(len, drawings)) > 100
+    assert draw(make_puzzle(50)) == drawings[50]
+
+
+# Maps
+
+def test_map_round_trip(tmp_path):
+    path = tmp_path / "disk.map.gz"
+    files = [
+        File("\\\u0416 \ud800.txt", [(0, 5, 2), (2, 1, 1)], modified=1_700_000_000, accessed=5),
+        File("\\sparse", [(0, 10, 1), (16, 11, 2)], "compressed or sparse"),
+        File("", [(0, 0, 1)]),
+    ]
+    write_map(path, Disk(20, files, 8192))
+    disk = read_map(path)
+    assert (disk.clusters, disk.cluster_size) == (20, 8192)
+    assert [
+        (file.path, file.extents, file.fixed, file.modified, file.accessed) for file in disk.files
+    ] == [(file.path, file.extents, file.fixed, file.modified, file.accessed) for file in files]
+    with pytest.raises(FileExistsError):
+        write_map(path, disk)
+
+
+HEADER = '{"format": "defrag map", "version": 1, "cluster_size": 4096, "clusters": 9}\n'
+
+
+@pytest.mark.parametrize(("content", "message"), [
+    (b"", "not a disk map"),
+    (b"hello", "not a disk map"),
+    (gzip.compress(b""), "not a disk map"),
+    (gzip.compress(b"hello"), "not a disk map"),
+    (gzip.compress(b"[]"), "not a disk map"),
+    (gzip.compress(HEADER.replace("1,", "2,").encode()), "version 2"),
+    (gzip.compress(f"{HEADER}{{}}".encode()), "damaged"),
+    (gzip.compress(HEADER.encode() * 50)[:-12], "damaged"),
+    (gzip.compress(f'{HEADER}{{"path": "a", "extents": [[8, 2]]}}'.encode()), "contradicts itself"),
+])
+def test_damaged_maps(tmp_path, content, message):
+    path = tmp_path / "bad.map.gz"
+    path.write_bytes(content)
+    with pytest.raises(MapError, match=message):
+        read_map(path)
+
+
+# simulate.py
+
+@pytest.fixture
+def run(capsys):
+    """Return a function that runs simulate.py and returns its code, output and errors."""
+
+    def run_simulate(*args):
+        code = simulate.main([str(arg) for arg in args])
+        return code, *capsys.readouterr()
+
+    return run_simulate
+
+
+def test_list(run):
+    code, output, _ = run("list")
+    assert code == 0
+    assert "  compact       Move all files together" in output
+    assert "_layout" not in output
+    assert "  busy          logs" in output
+
+
+def test_watch(run):
+    code, output, _ = run("watch", "fill_gaps", "A..B.CC")
+    assert code == 0
+    assert output == "A..B.CC\nACCB...  C: 2 from 5 to 1\n1 moves of 2 clusters in total\n"
+    assert run("watch", "compact", "60")[0] == 0
+    code, _, errors = run("watch", "compact", "A B")
+    assert code == 1
+    assert "not a drawing" in errors
+
+
+def test_own_algorithm(run, tmp_path):
+    path = tmp_path / "mine.py"
+    path.write_text('"""Break things.\n\nMore."""\n\ndef run(disk):\n'
+                    "    for file in disk.files:\n        disk.move(file, 0)\n")
+    code, output, _ = run("check", path)
+    assert code == 1
+    assert "mine FAILED on disk 1: MoveError: cannot move" in output
+    assert "(mine.py line 7)" in output
+    assert "    before: " in output
+    code, output, _ = run("bench", path, "--disk", "full")
+    assert code == 1
+    assert "    FAILED: MoveError" in output
+
+    path.write_text("")
+    code, _, errors = run("check", path)
+    assert code == 1
+    assert "has no run(disk) function" in errors
+    assert "no file" in run("check", tmp_path / "missing.py")[2]
+    assert "no algorithm called nothing; there are by_folder, compact" in run("check", "nothing")[2]
+
+
+def test_check(run):
+    assert run("check", "defragment", "compact", "-n", 20)[:2] == (
+        0, "defragment: no mistakes on 20 disks\ncompact: no mistakes on 20 disks\n")
+
+
+def test_new_show_and_bench(run, tmp_path):
+    path = tmp_path / "small.map.gz"
+    code, output, _ = run("new", "busy", path, "--size", "1G", "--full", "60%", "--seed", 3)
+    assert code == 0
+    assert "1.00 GiB, 60% full" in output
+    assert run("new", "busy", path)[0] == 1  # exists already
+
+    before = run("show", path)[1]
+    after = run("show", path, "--after", "compact")[1]
+    assert "\n0 files are fragmented, into 0 extra pieces\n1 gaps" in after
+    assert "\n0 files are fragmented" not in before
+
+    code, output, _ = run("bench", "--disk", path, "--drive", "ssd")
+    assert code == 0
+    lines = output.splitlines()
+    assert lines[0].startswith(f"{path}: 1.00 GiB, 60% full")
+    assert [line.split()[0] for line in lines[1:]] == [
+        "algorithm", "(before)", *simulate.algorithm_names()]
+
+    code, output, _ = run("bench", "compact", "--disk", path, "--csv")
+    before, after = csv.DictReader(io.StringIO(output))
+    assert (before["algorithm"], after["algorithm"]) == ("", "compact")
+    assert int(before["extra_pieces"]) > int(after["extra_pieces"]) == 0
+    assert float(before["reading_seconds"]) > float(after["reading_seconds"])
+    assert int(after["moved_bytes"]) % 4096 == 0
+    assert "no disk map missing" in run("bench", "--disk", "missing")[2]
+
+
+# diskmap.py
+
+def u16(text):
+    return text.encode("utf-16-le", "surrogatepass")
+
+
+def chain(items):
+    """Join structures whose second or, for names, first field says where the next one is."""
+    data = b""
+    for i, (step_at, item) in enumerate(items):
+        item += bytes(-len(item) % 8)
+        step = 0 if i == len(items) - 1 else len(item)
+        data += item[:step_at] + struct.pack("<I", step) + item[step_at + 4:]
+    return data
+
+
+def layout_name(parent, name, flags):
+    text = u16(name)
+    return 0, struct.pack("<IIQII", 0, flags, parent, len(text), 0) + text
+
+
+def layout_stream(identifier, kind, pointers, flags=0, attribute_flags=0):
+    """pointers is [(next vcn, lcn), ...]"""
+    text = u16(identifier)
+    text += bytes(-(48 + len(text)) % 8)
+    extents = struct.pack("<I4xI4xq", 3, len(pointers), 0)
+    extents += b"".join(struct.pack("<qq", *pointer) for pointer in pointers)
+    return 4, struct.pack(
+        "<IIIIqqIIII", 1, 0, flags, 48 + len(text) if pointers else 0, 0, 0, 0, kind,
+        attribute_flags, len(u16(identifier)),
+    ) + text + extents
+
+
+def layout_file(record, names, streams, modified=0, accessed=0):
+    parts = [
+        chain(names),
+        chain(streams),
+        struct.pack("<qqqqIIIQI", 0, accessed, modified, 0, 0, 0, 0, 0, 0),
+    ]
+    offsets = [48 + sum(map(len, parts[:i])) if part else 0 for i, part in enumerate(parts)]
+    sequence = 7 << 48  # says how often the record was reused
+    return 4, struct.pack("<IIIIQIIII8x", 1, 0, 0, 0, sequence | record, *offsets, 60) + b"".join(parts)
+
+
+def parse(*files):
+    data = chain(files)
+    return list(diskmap.parse_layout(struct.pack("<IIII", len(files), 16, 1, 0) + data))
+
+
+SEQUENCE = 3 << 48
+FILES = [
+    layout_file(0, [layout_name(SEQUENCE | 5, "$MFT", 3)], [layout_stream("", 0x80, [(8, 100)])]),
+    layout_file(5, [layout_name(SEQUENCE | 5, ".", 3)],
+                [layout_stream("", 0xA0, [(1, 90)])]),
+    layout_file(11, [layout_name(SEQUENCE | 5, "$Extend", 3)], []),
+    layout_file(30, [layout_name(SEQUENCE | 11, "$UsnJrnl", 3)],
+                [layout_stream(":$J:$DATA", 0x80, [(16, -1), (18, 80)], 0, 0x200)]),
+    layout_file(40, [layout_name(SEQUENCE | 5, "b dir", 3)],
+                [layout_stream("", 0xA0, [(1, 91)])]),
+    # With a short name first, then a hard link in another folder
+    layout_file(41, [layout_name(SEQUENCE | 40, "SECRET~1.TXT", 2),
+                     layout_name(SEQUENCE | 40, "Secret plan \u0416.txt", 1),
+                     layout_name(SEQUENCE | 5, "link.txt", 0)],
+                [layout_stream("", 0x80, [(2, 10), (5, 20)]),
+                 layout_stream(":private:$DATA", 0x80, [(1, 30)])],
+                modified=133_444_800_000_000_000, accessed=133_444_800_010_000_000),
+    layout_file(42, [layout_name(SEQUENCE | 40, "A.txt", 3)],
+                [layout_stream("", 0x80, [(3, 40)], attribute_flags=0x800)]),
+    layout_file(43, [layout_name(SEQUENCE | 5, "pagefile.sys", 3)],
+                [layout_stream("", 0x80, [(4, 50)])]),
+    layout_file(44, [layout_name(SEQUENCE | 5, "a.bin", 3)],
+                [layout_stream("", 0x80, [(4, 60)], flags=1)]),
+    layout_file(45, [layout_name(SEQUENCE | 5, "small.txt", 3)], []),
+]
+
+
+def test_parse_layout():
+    entry = parse(*FILES)[5]
+    assert entry.record == 41
+    assert entry.names == [(40, "SECRET~1.TXT", False), (40, "Secret plan \u0416.txt", True),
+                           (5, "link.txt", False)]
+    assert [(stream.identifier, stream.extents) for stream in entry.streams] == [
+        ("", [(0, 10, 2), (2, 20, 3)]), (":private:$DATA", [(0, 30, 1)])]
+    assert (entry.modified, entry.accessed) == (1_700_006_400, 1_700_006_401)
+    assert parse(*FILES)[9].streams == []
+    assert list(diskmap.parse_layout(struct.pack("<IIII", 0, 0, 1, 0))) == []
+
+
+def test_list_files():
+    files = diskmap.list_files(parse(*FILES), keep_names=True)
+    assert {file.path: file.fixed for file in files} == {
+        "\\$MFT": "system file",
+        "\\": "system file",
+        "\\$Extend\\$UsnJrnl:$J": "system file",
+        "\\b dir\\": None,
+        "\\b dir\\Secret plan \u0416.txt": None,
+        "\\b dir\\Secret plan \u0416.txt:private": None,
+        "\\b dir\\A.txt": "compressed or sparse",
+        "\\pagefile.sys": "kept open by Windows",
+        "\\a.bin": "marked as immovable by Windows",
+    }
+
+
+def test_hidden_names(monkeypatch):
+    monkeypatch.setattr(diskmap, "COMMON_EXTENSION", 3)
+    files = diskmap.list_files(parse(*FILES), keep_names=False)
+    assert [file.path for file in files] == [
+        "\\$MFT", "\\", "\\$Extend\\$UsnJrnl:$J",
+        "\\2\\", "\\2\\2.txt", "\\2\\2.txt:2", "\\2\\1.txt",
+        "\\pagefile.sys", "\\1",  # .bin is rare here, so it is hidden too
+    ]
+
+
+def test_folders_in_a_circle():
+    entries = parse(layout_file(50, [layout_name(51, "a", 3)], []),
+                    layout_file(51, [layout_name(50, "b", 3)], []))
+    paths = diskmap.Paths(entries, keep_names=True)
+    assert not paths.is_system_file(50)
+    assert paths.path(50).endswith("\\b\\a")
+
+
+def test_make_consistent():
+    files = [
+        File("\\a", [(0, 0, 4)]),
+        File("\\b", [(0, 10, 2), (2, 3, 2)]),  # claims a cluster of a
+        File("\\c", [(0, 6, 2)]),  # free by the time the bitmap was read
+        File("\\c", [(0, 14, 1)]),  # has the same name
+        File("\\d", [(0, 19, 5)]),  # past the end
+    ]
+    disk, unknown = diskmap.make_consistent(files, [(5, 4), (13, 1), (17, 3)], 20, 4096)
+    assert {file.path: file.extents for file in disk.files} == {
+        "\\a": [(0, 0, 4)],
+        "\\c": [(0, 6, 2)],
+        "(unknown)": [(0, 4, 1), (1, 9, 4), (5, 14, 3)],
+    }
+    assert not disk.file("(unknown)").movable
+    assert unknown == 8
+    assert disk.gaps() == [(5, 1), (8, 1), (13, 1), (17, 3)]
+
+    disk, unknown = diskmap.make_consistent(files[:1], [(4, 16)], 20, 4096)
+    assert unknown == 0
+    assert [file.path for file in disk.files] == ["\\a"]
+
+
+def test_diskmap_only_works_on_windows(capsys):
+    assert diskmap.main(["C:", "c.map.gz"]) == 1
+    assert "only works on Windows" in capsys.readouterr().err

@@ -1,0 +1,132 @@
+# Simulator
+
+Tries out defragmentation algorithms on simulated NTFS volumes. It only knows which
+clusters belong to which file, so it is fast, needs no Windows and cannot damage anything.
+
+```
+uv run simulate.py list
+uv run simulate.py watch compact "AB.A.#B..C"
+uv run simulate.py check
+uv run simulate.py bench
+```
+
+- `watch` shows the disk after each move. In the drawing, each character is a cluster:
+  letters and digits are files, `.` is free and `#` cannot be moved.
+- `check` runs algorithms on 1000 tiny disks with files in random pieces, some of them
+  completely full, and reports the first one where something goes wrong. Pass its number
+  to `watch` to see what happened.
+- `bench` compares algorithms on larger disks. Without `--disk` it uses four made-up ones.
+- `show` prints what a disk looks like, with `--after ALGORITHM` how that leaves it.
+- `new` makes up a disk of another size or fill level and saves it as a map.
+
+## Writing an algorithm
+
+Create a file in `algorithms/`, or anywhere if you name its path instead. It needs a
+description and a function `run(disk)`:
+
+```python
+"""Move each file to the first gap before it that is large enough."""
+
+
+def run(disk):
+    for file in list(disk.files):
+        gap = disk.first_gap(file.clusters)
+        if file.movable and gap and gap[0] < file.start:
+            disk.move(file, gap[0])
+```
+
+```
+uv run simulate.py check my_algorithm.py
+uv run simulate.py bench my_algorithm.py compact --disk busy
+```
+
+Clusters are numbered from 0. An algorithm can use:
+
+| | |
+|---|---|
+| `disk.clusters`, `disk.free`, `disk.cluster_size` | clusters in total and free, bytes per cluster |
+| `disk.files` | all files, in no particular order |
+| `disk.gaps()` | `[(first cluster, count), ...]` in disk order |
+| `disk.first_gap(count, start)` | first free stretch of at least `count` clusters from `start` on |
+| `disk.best_gap(count)` | smallest gap of at least `count` clusters |
+| `disk.largest_gap()` | largest gap |
+| `disk.is_free(lcn, count)` | whether all these clusters are free |
+| `disk.next_extent(lcn)` | `(file, vcn, lcn, count)` for what is at or after a cluster |
+| `disk.move(file, lcn)` | move a whole file to `lcn` |
+| `disk.move(file, lcn, vcn, count)` | move `count` clusters of it, from number `vcn` of the file on |
+| `file.path`, `file.folder` | a path ending with `\` is the index of that folder |
+| `file.extents` | `[(vcn, lcn, count), ...]` in file order |
+| `file.clusters`, `file.start`, `file.fragments` | size, first cluster, number of pieces |
+| `file.movable`, `file.fixed` | whether it can be moved, and if not, why |
+| `file.modified`, `file.accessed` | seconds since 1970 |
+
+The searches return `None` if there is nothing. `disk.move` raises `MoveError` where
+Windows would refuse. `algorithms/_layout.py` puts files in any order you give it, which
+is enough for algorithms that only differ in the order.
+
+`check` and `bench` report an algorithm as failed if it
+
+- raises an error, such as for a move onto clusters that are in use,
+- changes files in any other way than with `disk.move`,
+- leaves the files in more pieces than before, or
+- has moved a hundred times as much as there is on the disk and still goes on.
+
+## What the table of `bench` means
+
+| | |
+|---|---|
+| fragmented | files in more than one piece |
+| extra pieces | pieces beyond the first one of each file |
+| gaps, largest gap | how scattered the free space is |
+| moves, moved | how much the algorithm did; on an SSD this is wear |
+| takes | estimated time for these moves |
+| reading | estimated time to read all files, one folder after the other |
+| computing | time that the algorithm and the simulator took on this computer |
+
+"Reading" is only one way to use a disk, and it is exactly what `by_folder` optimizes for.
+
+The two estimates are for a typical 7200 rpm hard disk or, with `--drive ssd`, a SATA SSD,
+with the volume filling the whole drive. They have not been compared with a real drive, so
+use them to compare algorithms and not to predict how long something will take. The
+numbers are in `drives.py`.
+
+## Maps of real disks
+
+On Windows, from an Administrator prompt:
+
+```
+uv run diskmap.py C: c.map.gz
+```
+
+This only reads the volume. Then, on any system:
+
+```
+uv run simulate.py show c.map.gz
+uv run simulate.py bench --disk c.map.gz
+```
+
+With a million files, `bench` needs a few minutes.
+
+The map contains where each file is, when it was last modified and accessed, and whether
+it can be moved, but nothing of what is in it. File and folder names are replaced by
+numbers in the same alphabetical order. Extensions that at least 20 files share are kept.
+`--names` includes the real names; think twice before putting such a map in a public
+repository. `maps.py` describes the format.
+
+## What is simulated and what is not
+
+A move is accepted or refused as by `FSCTL_MOVE_FILE`: all target clusters have to be free
+beforehand, and any part of a file can be moved. The Windows tests carry out the moves of
+every algorithm on a real volume too and compare the outcome.
+
+Where Windows allows more under special conditions, the simulator is stricter:
+
+- Compressed and sparse files cannot be moved. Windows moves them in units of 16 clusters.
+- System files such as `$MFT` cannot be moved. Windows can move some of them in part.
+
+Not simulated: other programs that use the disk in the meantime, so a real tool also has
+to expect that a gap is gone by the time it wants to use it. Files that are so small that
+they are stored in the MFT have no clusters and do not appear.
+
+The made-up disks come from writing, extending and deleting files at random. New files go
+to gaps in a way that resembles NTFS, but it is an approximation.

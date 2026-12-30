@@ -1,0 +1,77 @@
+"""Reads and writes disk maps: what is where on a volume, without the contents.
+
+A map is gzipped text. The first line describes the volume and each further line one
+file, folder index or other NTFS stream that has clusters, all as JSON:
+
+    {"format": "defrag map", "version": 1, "cluster_size": 4096, "clusters": 1000}
+    {"path": "\\\\a.txt", "extents": [[500, 8], [120, 3]], "modified": 1700000000}
+    {"path": "\\\\$Boot", "extents": [[0, 2]], "fixed": "system file"}
+
+Extents are [first cluster, cluster count] in file order. The first cluster is -1 for a
+hole in a compressed or sparse file. "fixed" says why something cannot be moved. The
+clusters that nothing in the map claims are free.
+"""
+
+import gzip
+import json
+import zlib
+
+from simulator.disk import Disk, DiskError, File
+
+HEADER = {"format": "defrag map", "version": 1}
+HOLE = -1
+
+
+class MapError(Exception):
+    """A file that is not a usable disk map."""
+
+
+def write_map(path, disk):
+    """Write a map. Refuses to overwrite an existing file."""
+    with gzip.open(path, "xt", encoding="utf-8", newline="\n") as out:
+        header = {**HEADER, "cluster_size": disk.cluster_size, "clusters": disk.clusters}
+        out.write(json.dumps(header) + "\n")
+        for file in disk.files:
+            extents = []
+            end = 0
+            for vcn, lcn, count in file.extents:
+                if vcn > end:
+                    extents.append((HOLE, vcn - end))
+                extents.append((lcn, count))
+                end = vcn + count
+            entry = {"path": file.path, "extents": extents}
+            for key in "fixed", "modified", "accessed":
+                if value := getattr(file, key):
+                    entry[key] = value
+            # This escapes everything but ASCII, which also takes care of halves of
+            # characters. Windows allows those in file names, but UTF-8 has none.
+            out.write(json.dumps(entry, separators=(",", ":")) + "\n")
+
+
+def read_file(entry):
+    extents = []
+    vcn = 0
+    for lcn, count in entry["extents"]:
+        if lcn != HOLE:
+            extents.append((vcn, lcn, count))
+        vcn += count
+    return File(entry["path"], extents, entry.get("fixed"),
+                entry.get("modified", 0), entry.get("accessed", 0))
+
+
+def read_map(path):
+    """Return the Disk described by a map."""
+    try:
+        with gzip.open(path, "rt", encoding="utf-8") as lines:
+            header = json.loads(next(lines, "null"))
+            if not isinstance(header, dict) or header.get("format") != HEADER["format"]:
+                raise MapError(f"{path} is not a disk map")
+            if header["version"] != HEADER["version"]:
+                raise MapError(f"{path} is a disk map of version {header['version']}, but "
+                               f"only version {HEADER['version']} is supported")
+            return Disk(header["clusters"], [read_file(json.loads(line)) for line in lines],
+                        header["cluster_size"])
+    except (gzip.BadGzipFile, zlib.error, EOFError, ValueError, KeyError, TypeError) as exc:
+        raise MapError(f"{path} is not a disk map, or it is damaged: {exc!r}") from exc
+    except DiskError as exc:
+        raise MapError(f"{path} contradicts itself: {exc}") from exc

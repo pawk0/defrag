@@ -19,9 +19,13 @@ from pathlib import Path
 import pytest
 
 import gaps as gaps_module
+import simulate
+from simulator.disk import MoveError
+from simulator.maps import read_map
 
 DRIVE = os.environ.get("GAPS_TEST_DRIVE", "")
 SCRIPT = Path(__file__).resolve().parent.parent / "gaps.py"
+MAP_SCRIPT = SCRIPT.with_name("diskmap.py")
 CLUSTER = 4096
 
 pytestmark = pytest.mark.skipif(
@@ -797,3 +801,149 @@ def test_refuses_file_compressed_by_windows():
         assert_refused(
             "compressed or sparse", gap, packed, "--side", "left", "--dry-run",
         )
+
+
+@pytest.fixture
+def map_disk(tmp_path):
+    """Return a function that maps the test drive and returns the disk and the output."""
+
+    def make(*args):
+        path = tmp_path / f"{len(list(tmp_path.iterdir()))}.map.gz"
+        run("fsutil", "volume", "flush", DRIVE)
+        result = run(sys.executable, str(MAP_SCRIPT), DRIVE, str(path), *args)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert "unknown" not in result.stdout  # nothing else uses this drive
+        disk = read_map(path)
+        # This is in a path if Windows did not tell the name of a folder.
+        assert not any("(record" in file.path for file in disk.files)
+        return disk, result.stdout
+
+    return make
+
+
+def path_in_map(path):
+    return str(path)[len(DRIVE):]
+
+
+def test_map(work, map_disk):
+    work.make_gap()
+    fragmented = work.make_fragmented("Fragmented \u0416.bin")
+    with Path(f"{fragmented}:stream").open("wb") as stream:
+        stream.write(os.urandom(3 * CLUSTER))
+    folder = work.dir / "folder"
+    folder.mkdir()
+    for i in range(100):  # enough for an index with clusters of its own
+        (folder / f"{i:03} with a long name to fill the index.txt").touch()
+    compressed = work.dir / "compressed.bin"
+    compressed.write_bytes(b"abcd" * CLUSTER * 16)
+    assert run("compact", "/c", str(compressed)).returncode == 0
+    sparse = work.dir / "sparse.bin"
+    sparse.touch()
+    assert run("fsutil", "sparse", "setflag", str(sparse)).returncode == 0
+    with sparse.open("r+b") as file:
+        file.seek(100 * CLUSTER)
+        file.write(os.urandom(CLUSTER))
+    without_holes = work.write("without holes.bin", 10)
+    assert run("fsutil", "sparse", "setflag", str(without_holes)).returncode == 0
+    (work.dir / "small.txt").write_text("fits in the MFT")
+    os.link(fragmented, folder / "another name")
+
+    disk, output = map_disk("--names")
+    assert "contains file names" in output
+    assert disk.cluster_size == CLUSTER
+    assert disk.gaps() == [
+        (int(gap["start_cluster"]), int(gap["clusters"])) for gap in list_gaps()]
+    paths = [path for path in work.dir.iterdir() if path.is_file() and path.name != "small.txt"]
+    assert len(paths) == 7
+    for path in paths:
+        # fsutil lists holes with a location that does not exist.
+        expected = [extent for extent in fsutil_extents(path) if extent[1] < disk.clusters]
+        names = {path_in_map(path)}
+        if path == fragmented:
+            names.add(path_in_map(folder / "another name"))
+        file, = [file for file in disk.files if file.path in names]
+        assert file.extents == expected
+        assert file.modified == int(path.stat().st_mtime)
+        assert file.movable == (path not in (compressed, sparse, without_holes)), file.fixed
+    index = disk.file(path_in_map(folder) + "\\")
+    assert index.extents == fsutil_extents(folder)
+    assert index.movable
+    streams = [file for file in disk.files if file.path.endswith(":stream")]
+    assert [stream.clusters for stream in streams] == [3]
+    assert not any("small.txt" in file.path for file in disk.files)
+    for name in ("$MFT", "$LogFile", "$Bitmap", "$Boot"):
+        assert disk.file(f"\\{name}").fixed == "system file"
+
+    hidden, output = map_disk()
+    assert "replaced by numbers" in output
+    assert hidden.gaps() == disk.gaps()
+    assert sorted(file.extents for file in hidden.files) == sorted(
+        file.extents for file in disk.files)
+    for file in hidden.files:
+        assert not re.search("fragmented|folder|stream|long name|compressed", file.path,
+                             re.IGNORECASE)
+
+
+def test_map_is_not_overwritten(tmp_path):
+    path = tmp_path / "precious.map.gz"
+    path.write_text("precious")
+    result = run(sys.executable, str(MAP_SCRIPT), DRIVE, str(path))
+    assert result.returncode == 1
+    assert "already exists" in result.stderr
+    assert path.read_text() == "precious"
+
+
+def windows_move(path, lcn, vcn, count):
+    """Move part of a file, as the simulator does with Disk.move."""
+    k32 = gaps_module.load_kernel32()
+    with gaps_module.open_volume(k32, DRIVE) as volume, \
+            gaps_module.open_file(k32, path) as handle:
+        for _ in gaps_module.move_clusters(k32, volume, handle, vcn, lcn, count):
+            pass
+
+
+@pytest.mark.parametrize("name", simulate.algorithm_names())
+def test_windows_moves_files_like_the_simulator(work, map_disk, name):
+    work.make_gap(30)
+    for i in range(3):
+        work.make_fragmented(f"fragmented {i}.bin", pieces=3 + i, clusters=7)
+        work.write(f"{i}.bin", 20)
+    (work.dir / "middle").mkdir()
+    for i in range(40):  # so that the folder has an index with clusters of its own
+        (work.dir / "middle" / f"{i:03} with a long name to fill the index.txt").touch()
+
+    disk, _ = map_disk("--names")
+    own = path_in_map(work.dir) + "\\"
+    for file in disk.files:
+        if not file.path.startswith(own) and file.movable:
+            file.fixed = "not part of this test"
+    moves = []
+    disk.on_move = lambda file, vcn, sources, lcn: moves.append(
+        (file.path, lcn, vcn, sum(count for _, count in sources)))
+    simulate.load_algorithm(name).run(disk)
+    assert moves
+
+    for path, *move in moves:
+        windows_move(Path(DRIVE + path), *move)
+    after, _ = map_disk("--names")
+    assert {file.path: file.extents for file in after.files if file.path.startswith(own)} == {
+        file.path: file.extents for file in disk.files if file.path.startswith(own)}
+
+
+def test_windows_refuses_the_same_moves_as_the_simulator(work, map_disk):
+    path = work.write("a.bin", 20)
+    other = work.write("b.bin", 20)
+    disk, _ = map_disk("--names")
+    file = disk.file(path_in_map(path))
+    start = file.start
+    for lcn, vcn, count in [
+        (disk.file(path_in_map(other)).start, 0, 20),  # onto another file
+        (start + 1, 0, 20),  # onto itself
+        (start, 0, 20),  # to where it is already
+        (disk.clusters - 10, 0, 20),  # past the end of the volume
+    ]:
+        with pytest.raises(MoveError):
+            disk.move(file, lcn, vcn, count)
+        with pytest.raises(OSError, match="WinError"):
+            windows_move(path, lcn, vcn, count)
+    assert_at(path, start, 20)

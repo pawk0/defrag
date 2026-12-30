@@ -19,4 +19,4 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - uses: astral-sh/setup-uv@v7
-      - run: uv run --locked --group test pytest -v tests/test_logic.py
+      - run: uv run --locked --group test pytest -v tests/test_logic.py tests/test_simulator.py

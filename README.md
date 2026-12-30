@@ -88,6 +88,28 @@ to copy: D:\music (1.20 GiB)
 into gap C-1A2B-5K (2.00 GiB), leaving 818.50 MiB of it free
 ```
 
+## Simulator
+
+`simulate.py` tries out defragmentation algorithms on simulated volumes, without touching
+a real disk and on any system. It shows each move on tiny disks, looks for mistakes, and
+compares algorithms on larger disks:
+
+```
+uv run simulate.py watch compact "AB.A.#B..C"
+uv run simulate.py check
+uv run simulate.py bench
+```
+
+To use the layout of a real volume, save a map of it from an Administrator prompt. This
+only reads the volume, and replaces file names by numbers:
+
+```
+uv run diskmap.py C: c.map.gz
+uv run simulate.py bench --disk c.map.gz
+```
+
+See [simulator/README.md](simulator/README.md) for how to write an algorithm.
+
 ## Development
 
 Check changes with [ruff](https://docs.astral.sh/ruff/) and
@@ -104,6 +126,6 @@ Run the tests with [pytest](https://docs.pytest.org/):
 uv run --group test pytest
 ```
 
-Those in `tests/test_logic.py` run on any system. Those in `tests/test_windows.py` move
+Those in `tests/test_logic.py` and `tests/test_simulator.py` run on any system. Those in `tests/test_windows.py` move
 and copy real files, so they are skipped unless `GAPS_TEST_DRIVE` names a throwaway NTFS
 volume labelled `GAPSTEST`, such as the virtual disk that the Windows workflow creates.

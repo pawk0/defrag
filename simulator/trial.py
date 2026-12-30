@@ -1,0 +1,178 @@
+"""Runs algorithms on simulated disks, measures the outcome and looks for mistakes."""
+
+import time
+import traceback
+from dataclasses import dataclass
+from pathlib import Path
+
+from simulator.disk import Disk, DiskError
+from simulator.drives import Clock, reading_time
+from simulator.generate import make_puzzle
+
+# An algorithm that moves everything this many times over is not going to finish.
+MOST_MOVES_PER_CLUSTER = 100
+
+
+class EndlessMoves(Exception):
+    """An algorithm keeps moving the same clusters around."""
+
+
+@dataclass(frozen=True)
+class Layout:
+    """How well a disk is laid out. Leaves out what cannot be moved."""
+
+    files: int
+    fragmented: int  # files in more than one piece
+    extra_pieces: int  # beyond the first one of each file
+    gaps: int
+    largest_gap: int  # clusters
+    reading: float  # estimated seconds to read all files
+
+
+def measure(disk, drive):
+    fragments = [file.fragments for file in disk.files if file.movable]
+    return Layout(
+        files=len(fragments),
+        fragmented=sum(count > 1 for count in fragments),
+        extra_pieces=sum(fragments) - len(fragments),
+        gaps=len(disk.gaps()),
+        largest_gap=(disk.largest_gap() or (0, 0))[1],
+        reading=reading_time(drive, disk),
+    )
+
+
+@dataclass
+class Trial:
+    """What an algorithm did to a copy of a disk."""
+
+    disk: Disk  # afterwards
+    layout: Layout | None = None  # afterwards; None if the disk is no longer valid
+    moves: int = 0
+    moved: int = 0  # clusters
+    seconds: float = 0  # that the drive would need, as an estimate
+    computing: float = 0  # seconds that the algorithm and the simulator took here
+    problem: str | None = None  # what the algorithm did wrong
+
+
+def run_trial(algorithm, original, before, drive, on_move=None):
+    """Run an algorithm on a copy of a disk.
+
+    before is the Layout of the original. on_move is called after each move, with the disk
+    followed by the arguments of Disk.on_move.
+    """
+    disk = original.copy()
+    trial = Trial(disk)
+    clock = Clock(drive, disk)
+    limit = MOST_MOVES_PER_CLUSTER * disk.clusters
+
+    def count_move(file, vcn, sources, lcn):
+        clock.move(file, vcn, sources, lcn)
+        trial.moves += 1
+        trial.moved += sum(count for _, count in sources)
+        if on_move:
+            on_move(disk, file, vcn, sources, lcn)
+        if trial.moved > limit:
+            raise EndlessMoves("it moved everything many times over and still went on")
+
+    disk.on_move = count_move
+    started = time.perf_counter()
+    try:
+        algorithm.run(disk)
+    except Exception as exc:  # noqa: BLE001 (any error is a mistake in the algorithm)
+        trial.problem = describe_error(exc)
+    trial.computing = time.perf_counter() - started
+    trial.seconds = clock.seconds
+
+    damage = find_damage(original, disk)
+    if damage:
+        # Worse than an error, and the reason for it in case there was one as well
+        trial.problem = damage
+        return trial
+    trial.layout = measure(disk, drive)
+    if not trial.problem and trial.layout.extra_pieces > before.extra_pieces:
+        trial.problem = (f"the files are in {trial.layout.extra_pieces - before.extra_pieces} "
+                         "more pieces than before")
+    return trial
+
+
+def describe_error(exc):
+    """Return the message and the line of the algorithm that it comes from."""
+    simulator = Path(__file__).parent
+    frames = [frame for frame in traceback.extract_tb(exc.__traceback__)
+              if Path(frame.filename).parent != simulator]
+    where = f" ({Path(frames[-1].filename).name} line {frames[-1].lineno})" if frames else ""
+    return f"{type(exc).__name__}: {exc}{where}"
+
+
+def find_damage(original, disk):
+    """Return what is wrong with a disk that can only differ in where files are, or None.
+
+    Disk.move does not let this happen, but an algorithm might have changed the disk in
+    another way.
+    """
+    old = {file.path: file for file in original.files}
+    new = {file.path: file for file in disk.files}
+    if old.keys() != new.keys():
+        return "there are not the same files on the disk as before"
+    for path, file in new.items():
+        if file.fixed != old[path].fixed or (
+            file.fixed and file.extents != old[path].extents
+        ):
+            return f"{path} is no longer where it was, but it cannot be moved"
+        if file.movable:
+            end = 0
+            for vcn, _, count in file.extents:
+                if vcn != end:
+                    break
+                end += count
+            if end != old[path].clusters:
+                return f"{path} is no longer complete"
+    try:
+        gaps = disk.copy().gaps()
+    except DiskError as exc:
+        return str(exc)
+    if gaps != disk.gaps():
+        return "clusters are marked as free that are in use, or the other way round"
+    return None
+
+
+def clusters_of(disk):
+    """Return what is in each cluster: (path, number within the file) or None."""
+    clusters = [None] * disk.clusters
+    for file in disk.files:
+        for vcn, lcn, count in file.extents:
+            for i in range(count):
+                clusters[lcn + i] = file.path, vcn + i
+    return clusters
+
+
+def replay(disk, moves):
+    """Carry out [(path, vcn, sources, lcn), ...] one cluster at a time.
+
+    Does the same as Disk.move in the simplest possible way, as a second opinion on it.
+    """
+    clusters = clusters_of(disk)
+    for path, vcn, sources, target in moves:
+        old = [lcn + i for lcn, count in sources for i in range(count)]
+        for i, lcn in enumerate(old):
+            if clusters[lcn] != (path, vcn + i) or clusters[target + i] is not None:
+                raise DiskError(f"{path} was moved in a way that Windows would refuse")
+        for i, lcn in enumerate(old):
+            clusters[target + i] = clusters[lcn]
+        for lcn in old:
+            clusters[lcn] = None
+    return clusters
+
+
+def check_puzzle(algorithm, number, drive):
+    """Run an algorithm on one of the tiny disks. Return (disk, trial)."""
+    disk = make_puzzle(number)
+    moves = []
+    trial = run_trial(algorithm, disk, measure(disk, drive), drive,
+                      lambda _, file, *move: moves.append((file.path, *move)))
+    try:
+        if not trial.problem and replay(disk, moves) != clusters_of(trial.disk):
+            trial.problem = "the moves do not lead to what is on the disk now"
+    except DiskError as exc:
+        trial.problem = str(exc)
+    return disk, trial
