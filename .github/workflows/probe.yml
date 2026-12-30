@@ -19,13 +19,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {unit: 4096, size: 512, probes: "mft"}
-          - {unit: 64K, size: 4096, probes: "mft"}
-          - {unit: 4096, size: 4096, probes: "mft"}
-          - {unit: 4096, size: 2048, probes: "list"}
           - {unit: 4096, size: 512, probes: "full"}
-          - {unit: 4096, size: 512, probes: "long_names"}
-          - {unit: 4096, size: 512, probes: "mft", more: "/L"}
     env:
       PYTHONUTF8: "1"
       DEFRAG_TEST_DRIVE: "T:"

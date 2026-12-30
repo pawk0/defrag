@@ -259,44 +259,56 @@ def probe_list():
 
 
 def probe_full():
-    """What if there is no space left for the list or the MFT?"""
-    for spare in 300, 20, 1, 0:
-        base = folder("full")
-        path = write(base / "a.bin", 7000)
-        other = write(base / "b.bin", 700)
-        hole = write(base / "hole.bin", 8000)
-        filler = base / "filler.bin"
-        disk = take_map()
-        size = (disk.free - 1024 - spare) * disk.cluster_size
-        code = tw.run("fsutil", "file", "createnew", str(filler), str(size)).returncode
-        disk = take_map()
-        print(f"  {spare} to spare: filler {code}, {disk.free} free, gaps {disk.gaps()[-4:]}")
-        while mft_state()[0] < mft_state()[1] - 24 - 30:
-            (base / f"{mft_state()[0]}").touch()
-        disk = take_map()
-        errors = collections.Counter()
-        with handles(path) as move:
-            # Swap single clusters with the free ones
+    """What if there is hardly any space for the MFT or the list?"""
+    for spare in 40, 5, 2, 1:
+        for what in "mft", "list":
+            base = folder("full")
+            path = write(base / "a.bin", 7000)
+            hole = write(base / "hole.bin", 8000)
+            filler = base / "filler.bin"
+            if what == "mft":
+                while mft_state()[0] < mft_state()[1] - 8 - 5:
+                    (base / f"{mft_state()[0]}").touch()
+            disk = take_map()
+            size = (disk.free - 1024 - spare) * disk.cluster_size
+            code = tw.run("fsutil", "file", "createnew", str(filler), str(size)).returncode
+            disk = take_map()
+            before = disk
+            print(f"  {what}, {spare} to spare: filler {code}, {disk.free} free, "
+                  f"gaps {disk.gaps()[-4:]}, {mft_state()}")
+            errors = collections.Counter()
+            free = disk.free
             spots = [lcn + i for lcn, count in disk.gaps() for i in range(count)]
-            for vcn in range(1, 7000, 2):
-                old = disk.file(in_map(path)).extents
-                spot = spots.pop(0)
-                error = move(spot, vcn, 1)
-                errors[error] += 1
-                if not error:
-                    lcn = next(e[1] + vcn - e[0] for e in old if e[0] <= vcn < e[0] + e[2])
-                    spots.append(lcn)
-                elif errors[error] <= 2:
-                    now = take_map()
-                    print(f"    error {error} at {vcn}, {now.free} free, spot free: "
-                          f"{now.is_free(spot, 1)}, {describe(path)[1]}, {mft_state()}")
-                elif errors[error] > 200:
-                    break
-        now = take_map()
-        print(f"    {dict(errors)}, {now.free} free, {describe(path)[1]}, {mft_state()}")
-        report_changes(disk, now)
-        cleanup(base)
-        assert hole and other
+            random.Random(1).shuffle(spots)
+            old = {v + i: lcn + i for v, lcn, count in disk.file(in_map(path)).extents
+                   for i in range(count)}
+            with handles(path) as move:
+                for vcn in range(1, 7000, 2):
+                    spot = spots.pop(0)
+                    error = move(spot, vcn, 1)
+                    errors[error] += 1
+                    if not error:
+                        spots.append(old[vcn])
+                    now_free = sum(count for _, count in gaps_now())
+                    if now_free != free or error and errors[error] <= 2:
+                        print(f"    move {vcn // 2} error {error}: {free} -> {now_free} free, "
+                              f"{describe(path)[1]}, {mft_state()}")
+                        free = now_free
+                    if errors[error] > 20 and error:
+                        break
+            now = take_map()
+            print(f"    {dict(errors)}, {now.free} free, {describe(path)[1]}, {mft_state()}")
+            old, new = own_streams(before), own_streams(now)
+            for name in old.keys() | new.keys():
+                if old.get(name) != new.get(name):
+                    print(f"    {name}: {str(old.get(name))[-60:]} -> {str(new.get(name))[-90:]}")
+            cleanup(base)
+            assert hole
+
+
+def gaps_now():
+    with volumes.open_volume(K32, DRIVE) as volume:
+        return volumes.scan_volume(K32, volume)[0]
 
 
 def probe_long_names():
