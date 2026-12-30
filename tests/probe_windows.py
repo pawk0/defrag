@@ -174,177 +174,144 @@ def report_changes(before, after):
                           f"best {before.best_gap(count)}, first {before.first_gap(count)}")
 
 
-def probe_info():
+def mft_state():
     with volumes.open_volume(K32, DRIVE) as volume:
         mft = Mft(volume)
-        used = mft.in_use()
-        print(f"  {mft.clusters} clusters of {mft.cluster}, record size {mft.record_size}, "
-              f"valid {mft.valid} = {mft.records} records, {len(used)} in use, zone "
-              f"{mft.zone}-{mft.zone_end}")
-        print("  in use:", sorted(used))
-    disk = take_map()
-    for path, extents in own_streams(disk).items():
-        print("   ", path, extents)
-    print("  gaps", disk.gaps()[:10])
+        return len(mft.in_use()), mft.records, (mft.zone, mft.zone_end)
 
 
-def probe_pieces():
-    """When do further records and the list get clusters, for different ways to split a file?"""
-    pieces = 6000
-    for name, order, spread in [
-        ("in order, near", "order", 2), ("backwards, near", "backwards", 2),
-        ("at random, near", "random", 2), ("at random, far", "random", 0),
-        ("in order, far", "order", 0),
-    ]:
-        base = folder("pieces")
-        path = write(base / "a.bin", pieces)
-        disk = take_map()
-        space = disk.largest_gap()
-        rng = random.Random(1)
-        vcns = list(range(pieces))
-        places = [space[0] + 100 + spread * i for i in vcns]
-        if not spread:
-            step = (space[1] - 200) // pieces
-            places = [space[0] + 100 + step * i for i in vcns]
-            rng.shuffle(places)
-        if order == "random":
-            rng.shuffle(vcns)
-        if order == "backwards":
-            vcns.reverse()
-        print(f"  {name}, from {disk.file(in_map(path)).extents[:4]}")
-        last = None
-        errors = collections.Counter()
-        with handles(path) as move:
-            for i, vcn in enumerate(vcns, 1):
-                errors[move(places[vcn], vcn, 1)] += 1
-                if i % (20 if i < 1000 else 100) == 0:
-                    records, text = describe(path)
-                    kind = re.search(r"'(resident|clusters)'", text)
-                    key = (records if records < 4 else records // 10, kind and kind[1])
-                    if key != last or i == pieces:
-                        now = take_map()
-                        extents = now.file(in_map(path)).extents
-                        print(f"    after {i} moves, {len(extents)} extents: {text}")
-                        last = key
-        print("   ", describe(path, True)[1][:3000])
-        now = take_map()
-        print("    errors", dict(errors))
-        report_changes(disk, now)
-        with volumes.open_volume(K32, DRIVE) as volume:
-            print("    in use", len(Mft(volume).in_use()))
-        # Back together, in steps
-        lcn = sum(now.largest_gap()) - pieces - 10
-        with handles(path) as move:
-            for part in 0, 1, 2, 3:
-                size = pieces // 4
-                error = move(lcn + part * size, part * size, size)
-                print(f"    {part + 1}/4 together again (error {error}):", describe(path)[1])
-        report_changes(now, take_map())
-        with volumes.open_volume(K32, DRIVE) as volume:
-            print("    in use", len(Mft(volume).in_use()))
-        print("   ", describe(path, True)[1])
-        # How soon does it need more again?
-        last = 0
-        with handles(path) as move:
-            for i in range(0, 2000):
-                move(places[2 * i], 2 * i, 1)
-                if i % 20 == 0:
-                    records, text = describe(path)
-                    if records != last and records < 5:
-                        print(f"    split again with {2 * i} extents: {text}")
-                        last = records
-        cleanup(base)
+def split(path, pieces=None, disk=None):
+    """Bring every other cluster elsewhere. Returns the errors."""
+    disk = disk or take_map()
+    count = pieces or disk.file(in_map(path)).clusters
+    space = disk.largest_gap()[0] + 100
+    with handles(path) as move:
+        return collections.Counter(move(space + vcn, vcn, 1) for vcn in range(0, count, 2))
 
 
 def probe_mft():
-    """Where and by how much does the MFT grow?"""
-    for blocked in False, True:
+    """Where and by how much does the MFT grow, and when exactly?"""
+    for blocked in (0, 5, 0, 1):
         base = folder("mft")
-        count = 1000
-        paths = [write(base / f"{i}.bin", count) for i in range(16)]
         disk = take_map()
-        end = sum(disk.file("\\$MFT").extents[-1][1:])
-        print(f"  $MFT ends at {end}, next is {disk.next_extent(end)}")
         if blocked:
+            end = sum(disk.file("\\$MFT").extents[-1][1:])
             blocker = write(base / "blocker.bin", 1)
             with handles(blocker) as move:
-                print("  blocker to", end + 5, move(end + 5, 0, 1))
-        for path in paths:
-            disk = take_map()
-            space = disk.largest_gap()[0] + 100
-            with handles(path) as move:
-                for vcn in range(count):
-                    assert not move(space + 2 * vcn, vcn, 1)
-            now = take_map()
-            with volumes.open_volume(K32, DRIVE) as volume:
-                mft = Mft(volume)
-                print(f"  {path.name}: {describe(path)[1]}; {len(mft.in_use())} in use of "
-                      f"{mft.records}, zone {mft.zone}-{mft.zone_end}")
+                print("  MFT ends at", end, "blocker behind", blocked, "error",
+                      move(end + blocked, 0, 1))
+        # Fill the records with empty files, as that is the same and faster
+        records = mft_state()[1]
+        i = 0
+        while mft_state()[0] < records - 24 - 12:
+            (base / f"{i}").touch()
+            i += 1
+        print("  records", mft_state())
+        for i in range(8):
+            path = write(base / f"{i}.bin", 700)
+            disk, before = take_map(), mft_state()
+            errors = split(path, disk=disk)
+            now, after = take_map(), mft_state()
+            print(f"  {i}: {before} -> {after} {dict(errors)}")
             report_changes(disk, now)
-        print("  all together again")
-        for path in paths:
-            disk = take_map()
-            with handles(path) as move:
-                assert not move(sum(disk.largest_gap()) - count, 0, count)
-        with volumes.open_volume(K32, DRIVE) as volume:
-            mft = Mft(volume)
-            print(f"  {len(mft.in_use())} in use of {mft.records}; {describe(paths[0])[1]}")
         cleanup(base)
+        print("  after deleting all of it:", mft_state())
+
+
+def probe_list():
+    """Can the list be moved, and what if it needs more than a cluster?"""
+    base = folder("list")
+    for pieces in 4000, 45000:
+        path = write(base / f"{pieces}.bin", pieces * 2)
+        disk = take_map()
+        began = time.perf_counter()
+        last = []
+        space = disk.largest_gap()[0] + 100
+        errors = collections.Counter()
+        with handles(path) as move:
+            for part in range(0, pieces * 2, 2000):
+                errors += collections.Counter(move(space + vcn, vcn, 1)
+                                              for vcn in range(part, part + 2000, 2))
+                now = take_map()
+                own = [f for f in now.files if "ATTRIBUTE_LIST" in f.path and path.name in f.path]
+                if own and own[0].extents != last:
+                    last = own[0].extents
+                    print(f"    {part + 2000} extents: list {last}, {describe(path)[1]}")
+        print(f"  {time.perf_counter() - began:.0f} s, errors {dict(errors)}, "
+              f"in use {mft_state()}")
+        report_changes(disk, now)
+        lists = Path(f"{path}::$ATTRIBUTE_LIST")
+        disk = take_map()
+        file = disk.file(in_map(lists))
+        print("  movable for us:", file.movable, file.fixed)
+        target = sum(disk.largest_gap()) - 50
+        with handles(lists) as move:
+            print("  moving it:", move(target, 0, file.clusters))
+        print("  now", take_map().file(in_map(lists)).extents, describe(path)[1])
+        with handles(path) as move:
+            print("  back together:", move(sum(disk.largest_gap()) - 100 - pieces * 2, 0,
+                                           pieces * 2))
+        print("  now", take_map().file(in_map(lists)).extents, describe(path)[1])
+        path.unlink()
+        flush()
+        print("  after deleting it:", mft_state())
+    cleanup(base)
 
 
 def probe_full():
     """What if there is no space left for the list or the MFT?"""
-    base = folder("full")
-    path = write(base / "a.bin", 6000)
-    others = [write(base / f"other{i}.bin", 1000) for i in range(16)]
-    holes = write(base / "holes.bin", 12100)
-    small = write(base / "small.bin", 5)
-    filler = base / "filler.bin"
-    disk = take_map()
-    with volumes.open_volume(K32, DRIVE) as volume:
-        reserved = Mft(volume).reserved
-    size = (disk.free - reserved) * disk.cluster_size
-    print("  filler:", tw.run("fsutil", "file", "createnew", str(filler), str(size)).returncode)
-    small.unlink()
-    flush()
-    disk = take_map()
-    print(f"  {disk.free} free, {reserved} reserved, gaps {disk.gaps()[:8]}")
-    start = disk.file(in_map(holes)).extents
-    print("  holes:", start[:4])
-    for own in [path, *others]:
-        errors = collections.Counter()
+    for spare in 300, 20, 1, 0:
+        base = folder("full")
+        path = write(base / "a.bin", 7000)
+        other = write(base / "b.bin", 700)
+        hole = write(base / "hole.bin", 8000)
+        filler = base / "filler.bin"
         disk = take_map()
-        space, length = disk.largest_gap()
-        clusters = disk.file(in_map(own)).clusters
-        with handles(own) as move:
-            for vcn in range(0, clusters, 2):
-                # Swap within the free space, a cluster at a time
-                target = space + vcn % (length // 2) * 2
-                error = move(target, vcn, 1)
+        size = (disk.free - 1024 - spare) * disk.cluster_size
+        code = tw.run("fsutil", "file", "createnew", str(filler), str(size)).returncode
+        disk = take_map()
+        print(f"  {spare} to spare: filler {code}, {disk.free} free, gaps {disk.gaps()[-4:]}")
+        while mft_state()[0] < mft_state()[1] - 24 - 30:
+            (base / f"{mft_state()[0]}").touch()
+        disk = take_map()
+        errors = collections.Counter()
+        with handles(path) as move:
+            # Swap single clusters with the free ones
+            spots = [lcn + i for lcn, count in disk.gaps() for i in range(count)]
+            for vcn in range(1, 7000, 2):
+                old = disk.file(in_map(path)).extents
+                spot = spots.pop(0)
+                error = move(spot, vcn, 1)
                 errors[error] += 1
-                if error and errors[error] == 1:
+                if not error:
+                    lcn = next(e[1] + vcn - e[0] for e in old if e[0] <= vcn < e[0] + e[2])
+                    spots.append(lcn)
+                elif errors[error] <= 2:
                     now = take_map()
-                    print(f"    first error {error} at vcn {vcn}, {now.free} free, "
-                          f"{now.is_free(target, 1)}: {describe(own)[1]}")
+                    print(f"    error {error} at {vcn}, {now.free} free, spot free: "
+                          f"{now.is_free(spot, 1)}, {describe(path)[1]}, {mft_state()}")
+                elif errors[error] > 200:
+                    break
         now = take_map()
-        print(f"  {own.name}: errors {dict(errors)}, {now.free} free, "
-              f"{len(now.file(in_map(own)).extents)} extents, {describe(own)[1]}")
+        print(f"    {dict(errors)}, {now.free} free, {describe(path)[1]}, {mft_state()}")
         report_changes(disk, now)
-    cleanup(base)
+        cleanup(base)
+        assert hole and other
 
 
 def probe_long_names():
     """A longer name leaves less room in the first record."""
     for name in "a", "x" * 60, "x" * 200:
         base = folder("names")
-        path = write(base / f"{name}.bin", 6000)
+        path = write(base / f"{name}.bin", 7000)
         disk = take_map()
         space = disk.largest_gap()[0] + 100
         first = clusters = None
+        errors = collections.Counter()
         with handles(path) as move:
-            for vcn in range(6000):
-                assert not move(space + 2 * vcn, vcn, 1)
-                if vcn % 10 == 0 and (first is None or vcn % 100 == 0):
+            for vcn in range(0, 7000, 2):
+                errors[move(space + vcn, vcn, 1)] += 1
+                if vcn % 20 == 0:
                     records, text = describe(path)
                     if records and first is None:
                         first = vcn
@@ -353,27 +320,10 @@ def probe_long_names():
                         clusters = vcn
                         print("   ", text)
                         break
-        print(f"  name of {len(name)}: more records from {first} pieces on, list has clusters "
-              f"from {clusters} on")
+        print(f"  name of {len(name) + 4}: more records from {first} pieces on, list has "
+              f"clusters from {clusters} on, errors {dict(errors)}")
         report_changes(disk, take_map())
         cleanup(base)
-
-
-def probe_folders():
-    """The index of a folder has a record like that of a file."""
-    base = folder("folders")
-    for i in range(6000):
-        (base / f"{i:05}{'x' * 180}").touch()
-    disk = take_map()
-    index = disk.file(in_map(base) + "\\")
-    print(f"  index with {index.clusters} clusters, {len(index.extents)} extents")
-    space = disk.largest_gap()[0] + 100
-    with handles(base) as move:
-        errors = collections.Counter(move(space + 2 * vcn, vcn, 1)
-                                     for vcn in range(index.clusters))
-    print("  errors", dict(errors), describe(base)[1])
-    report_changes(disk, take_map())
-    cleanup(base)
 
 
 def probe_system():

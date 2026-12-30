@@ -19,11 +19,13 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {unit: 4096, size: 512, probes: "info pieces"}
-          - {unit: 4096, size: 512, probes: "info mft folders"}
-          - {unit: 4096, size: 512, probes: "long_names full"}
-          - {unit: 64K, size: 4096, probes: "info pieces mft"}
-          - {unit: 4096, size: 512, probes: "info pieces mft", more: "/L"}
+          - {unit: 4096, size: 512, probes: "mft"}
+          - {unit: 64K, size: 4096, probes: "mft"}
+          - {unit: 4096, size: 4096, probes: "mft"}
+          - {unit: 4096, size: 2048, probes: "list"}
+          - {unit: 4096, size: 512, probes: "full"}
+          - {unit: 4096, size: 512, probes: "long_names"}
+          - {unit: 4096, size: 512, probes: "mft", more: "/L"}
     env:
       PYTHONUTF8: "1"
       DEFRAG_TEST_DRIVE: "T:"
@@ -52,14 +54,3 @@ jobs:
         if: ${{ !cancelled() }}
         shell: pwsh
         run: 'chkdsk T: | Select-String "problems|errors|corrupt"'
-
-  system-drive:
-    runs-on: windows-latest
-    timeout-minutes: 10
-    env:
-      PYTHONUTF8: "1"
-    steps:
-      - uses: actions/checkout@v5
-      - uses: astral-sh/setup-uv@v7
-      - name: Count records (read only)
-        run: uv run --locked --group test python tests/probe_windows.py system
