@@ -14,7 +14,8 @@ uv run simulate.py bench
   letters and digits are files, `.` is free and `#` cannot be moved.
 - `check` runs algorithms on 1000 tiny disks with files in random pieces, some of them
   completely full or without space that can be used, and reports the first one where
-  something goes wrong. Pass its number to `watch` to see what happened.
+  something goes wrong. On some, NTFS takes a cluster (`+`) for each file in more than about
+  three pieces, so that this happens at all. Pass its number to `watch` to see what happened.
 - `bench` compares algorithms on larger disks. Without `--disk` it uses four made-up ones
   (see [how real they are](#how-real-the-made-up-disks-are)).
 - `show` prints what a disk looks like, with `--after ALGORITHM` how that leaves it.
@@ -47,7 +48,7 @@ Clusters are numbered from 0. An algorithm can use:
 |---|---|
 | `disk.clusters`, `disk.free`, `disk.cluster_size` | clusters in total and free, bytes per cluster |
 | `disk.available` | free clusters without those that Windows keeps; do not move more at once |
-| `disk.files` | all files, in no particular order |
+| `disk.files` | all files, in no particular order; NTFS can add some during a move (see below) |
 | `disk.gaps()` | `[(first cluster, count), ...]` in disk order |
 | `disk.first_gap(count, start)` | first free stretch of at least `count` clusters from `start` on |
 | `disk.best_gap(count)` | smallest gap of at least `count` clusters |
@@ -63,14 +64,16 @@ Clusters are numbered from 0. An algorithm can use:
 | `file.modified`, `file.accessed` | seconds since 1970 |
 
 The searches return `None` if there is nothing. `disk.move` raises `MoveError` where
-Windows would refuse, and may have moved a part of the file by then (see below). `algorithms/_layout.py` puts files in any order you give it, which
+Windows would refuse, and may have moved a part of the file by then (see below). As a move
+can also use up clusters, look for a gap right before each one instead of planning them all
+in advance. `algorithms/_layout.py` puts files in any order you give it, which
 is enough for algorithms that only differ in the order.
 
 `check` and `bench` report an algorithm as failed if it
 
 - raises an error, such as for a move onto clusters that are in use,
 - changes files in any other way than with `disk.move`,
-- leaves the files in more pieces than before, or
+- leaves the files in more pieces than before, unless the MFT has grown, or
 - has moved a hundred times as much as there is on the disk and still goes on.
 
 ## What the table of `bench` means
@@ -119,7 +122,7 @@ repository. `maps.py` describes the format.
 
 A move is accepted or refused as by `FSCTL_MOVE_FILE`, and any part of a file can be moved.
 The Windows tests carry out the moves of every algorithm on a real volume too and compare
-the outcome. Two things are easy to miss:
+the outcome. Three things are easy to miss:
 
 - Windows moves at most 1 MiB at once, one piece after the other, and stops at the first one
   whose target is not free. The move has failed then, but the pieces before it are in their
@@ -128,12 +131,24 @@ the outcome. Two things are easy to miss:
 - Windows keeps some of the free space for itself: 4 MiB on a new volume, and 17 MiB on a
   system drive in use. A map contains how much it was. If nothing else is free, Windows
   refuses all moves, and with less than 1 MiB more, a piece can only be as large as that.
+- NTFS needs space to note where the pieces of a file are. From about 230 pieces on, a file
+  needs further records in the MFT, one for every 100 to 300 pieces, and with thousands of
+  pieces a list of those records, which has clusters of its own. This is an additional file
+  with the name `...::$ATTRIBUTE_LIST`, which can be moved. When the MFT is full it grows by
+  256 KiB, into free space that an algorithm may have had other plans for, and it cannot be
+  moved. If there is no space for that, Windows refuses the move. None of this is given back
+  when the file is in one piece again.
 
 Where Windows allows more under special conditions, the simulator is stricter:
 
 - Compressed and sparse files cannot be moved. Windows moves them in units of 16 clusters.
 - System files such as `$MFT` cannot be moved. Windows can move some of them in part.
 - Clusters past the end of a file cannot be moved. Windows leaves them out.
+
+How many pieces fit in a record depends on how far apart they are. The simulator counts this
+like NTFS does, but it has to guess how the records are filled at the start. It puts the
+clusters that NTFS takes where they would go if the volume had just been mounted, which is
+also only a guess.
 
 Not simulated: other programs that use the disk in the meantime, so a real tool also has
 to expect that a gap is gone by the time it wants to use it. Files that are so small that

@@ -1,4 +1,4 @@
-"""Chooses clusters for new files like NTFS does, for making up disks.
+"""Chooses clusters for new files like NTFS does.
 
 This comes from recording where Windows Server 2025 put each of thousands of files on
 volumes of 512 MiB and 32 GiB. NTFS does not look for free clusters in the whole volume
@@ -8,7 +8,7 @@ it later. That is why it can cut up a large gap although there are smaller ones 
 
 from collections import Counter
 
-from simulator.disk import DiskError
+from simulator.records import MFT
 from simulator.runs import Gaps
 
 # When a volume is mounted, NTFS gets to know the longest gaps of each page of the bitmap.
@@ -27,9 +27,12 @@ class Ntfs:
 
     def __init__(self, disk):
         self.disk = disk
-        start = sum(disk.file("\\$MFT").extents[-1][1:])
-        size = min(disk.clusters // ZONE_SHARE, LARGEST_ZONE // disk.cluster_size)
-        self._whole_zone = start, min(start + size, disk.clusters)
+        self._whole_zone = 0, 0  # tiny disks can be without an MFT
+        for file in disk.files:
+            if file.path == MFT:
+                start = sum(file.extents[-1][1:])
+                size = min(disk.clusters // ZONE_SHARE, LARGEST_ZONE // disk.cluster_size)
+                self._whole_zone = start, min(start + size, disk.clusters)
         self.restart()
 
     def restart(self):
@@ -54,17 +57,17 @@ class Ntfs:
     def extend(self, file, count, bit_by_bit=False):
         """Open a file, add clusters at its end and close it."""
         if not 0 < count <= self.disk.available:
-            raise DiskError(f"cannot add {count} clusters with {self.disk.available} available")
+            raise ValueError(f"cannot add {count} clusters with {self.disk.available} available")
         before = file.clusters
         if not bit_by_bit:
-            self._allocate(file, count)
+            self.place(file, count)
         while (size := file.clusters - before) < count:
             step = next((total for total in STEPS if total > size), size + STEPS[-1]) - size
             if size >= STEPS[-1]:
                 # Take all steps that fit into the same gap at once.
                 steps = min(self._space_behind(file) // step, -(-(count - size) // step))
                 step *= max(steps, 1)
-            self._allocate(file, min(step, self.disk.available))
+            self.place(file, min(step, self.disk.available))
         self.disk.truncate(file, before + count)
 
     def delete(self, file):
@@ -75,8 +78,15 @@ class Ntfs:
         parts = ((max(lcn, start), min(lcn + count, end)) for lcn, count in self.disk.gaps())
         return [(first, last - first) for first, last in parts if first < last]
 
-    def _allocate(self, file, count):
-        """Add clusters to a file, in as few places as the known gaps allow."""
+    def place(self, file, count):
+        """Add free clusters to a file, in as few places as the known gaps allow."""
+        if file.path == MFT:  # this is what the zone is there for
+            end = sum(file.extents[-1][1:])
+            gap = self.disk.first_gap(1, end)
+            if gap and gap[0] == end < self._zone[1]:
+                piece = min(count, gap[1], self._zone[1] - end)
+                self.disk.append(file, end, piece)
+                count -= piece
         while count:
             lcn, space = self._find_gap(file, count)
             piece = min(count, space)

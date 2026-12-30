@@ -4,7 +4,7 @@ import random
 from dataclasses import dataclass
 from itertools import pairwise
 
-from simulator.disk import Disk, File
+from simulator.disk import MFT, Disk, File
 from simulator.drawing import FIXED, NAMES
 from simulator.ntfs import Ntfs
 
@@ -178,7 +178,8 @@ def make_puzzle(number):
 
     The same number gives the same disk. Higher numbers give larger disks, up to 200
     clusters. Some are completely full or empty, or have pieces that cannot be moved or
-    free clusters that Windows keeps.
+    free clusters that Windows keeps. On some, NTFS needs another cluster for each file in
+    more than about three pieces, which it would only do for thousands of them otherwise.
     """
     rng = random.Random(number)
     clusters = rng.randint(1, min(8 + number // 2, 200))
@@ -214,8 +215,19 @@ def make_puzzle(number):
         if path:
             extents.setdefault(path, []).append((vcn, lcn, count))
         lcn += count
-    return Disk(clusters, [
+    files = [
         File(path, sorted(own), "marked # in the drawing" if path[-1] == FIXED else None,
              modified=rng.randrange(1000), accessed=rng.randrange(1000))
         for path, own in sorted(extents.items())
-    ], reserved=rng.choice([0, 0, rng.randint(0, sum(p[2] for p in pieces if not p[0]))]))
+    ]
+    free = sum(count for path, _, count in pieces if not path)
+    reserved = rng.choice([0, 0, rng.randint(0, free)])
+    # There has to be enough space for NTFS, or an algorithm could get stuck halfway without
+    # having made a mistake: a list for each file, and one cluster for the MFT to grow by.
+    if free - reserved <= len(files) + 1 or rng.random() < 0.25:
+        return Disk(clusters, files, reserved=reserved)
+    for file in files:
+        if file.fixed:
+            file.path = MFT
+    return Disk(clusters, files, reserved=reserved, record_size=1,
+                free_records=rng.randint(0, 5))

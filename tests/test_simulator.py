@@ -13,8 +13,8 @@ import pytest
 
 import diskmap
 import simulate
-from simulator import sizes
-from simulator.disk import Disk, DiskError, File, MoveError
+from simulator import records, sizes
+from simulator.disk import MFT, Disk, DiskError, File, MoveError
 from simulator.drawing import draw, overview, parse_drawing
 from simulator.drives import DRIVES, Clock, Drive, reading_time
 from simulator.generate import PROFILES, make_disk, make_puzzle, system_files
@@ -218,6 +218,8 @@ def test_random_moves_match_moving_single_clusters():
         files = [file for file in disk.files if file.movable]
         moves = []
         disk.on_move = lambda file, *move, moves=moves: moves.append((file.path, *move))
+        disk.on_take = lambda file, vcn, lcn, count, moves=moves: moves.append(
+            (file.path, vcn, [(None, count)], lcn))
         for _ in range(60 if files and disk.free else 0):
             file = rng.choice(files)
             start, length = rng.choice(disk.gaps())
@@ -227,6 +229,164 @@ def test_random_moves_match_moving_single_clusters():
                 disk.move(file, start + rng.randrange(length), vcn, count)
             assert find_damage(original, disk) is None
         assert replay(original, moves) == clusters_of(disk)
+
+
+def split_up(disk, file, start):
+    """Move every other cluster of a file elsewhere. Return [(moves so far, what happened)]."""
+    taken = []
+    disk.on_take = lambda file, _vcn, lcn, count: taken.append((moves, file.path, lcn, count))
+    for moves, vcn in enumerate(range(0, file.clusters, 2), 1):
+        disk.move(file, start + vcn, vcn, 1)
+    return taken
+
+
+# All numbers in the next two tests are from Windows Server 2025.
+@pytest.mark.parametrize(("size", "name_length", "first", "most_further"), [
+    (1024, 5, 230, 21),
+    (1024, 64, None, 17),
+    (1024, 204, None, 8),
+    (4096, 5, 1248, None),
+])
+def test_room_in_records(size, name_length, first, most_further):
+    if first:
+        def in_pieces(count):
+            return [(i, 50_000 + 2 * i, 1) for i in range(count)] + [(count, 2003, 5000)]
+
+        room = records.room_for_extents(size, name_length)
+        assert records.extents_size(in_pieces(first - 2)) <= room
+        assert records.extents_size(in_pieces(first + 2)) > room
+    if most_further:
+        assert records.list_fits(size, name_length, most_further)
+        assert not records.list_fits(size, name_length, most_further + 1)
+
+
+def test_size_of_extents():
+    # The first cluster relative to the one before, and the count, each with a sign
+    assert records.extents_size([(0, 43764, 1)]) == 1 + 1 + 3 + 1
+    assert records.extents_size([(0, 43764, 1), (1, 43766, 1)]) == 6 + 3
+    assert records.extents_size([(0, 100, 127), (127, 50, 128)]) == 1 + 3 + 4
+    in_a_row = [(i, 43764 + 2 * i, 1) for i in range(147)]
+    assert records.extents_size(in_a_row) == 444
+
+
+def test_records_are_split_in_half():
+    in_a_row = [(i, 1000 + 2 * i, 1) for i in range(400)]
+    room = records.room_for_extents(1024)
+    assert room == 896
+    assert records.split(in_a_row[:290], room) is None
+    middle = records.split(in_a_row[:300], room)
+    assert middle and 145 <= middle <= 150  # 147 on Windows
+    assert records.split([(0, 1000, 1)], 1) is None
+    starts = records.pack(in_a_row, 100, room)
+    assert starts[0] == 0 and len(starts) == 2 and 290 <= starts[1] <= 300
+    assert records.pack(in_a_row[:20], 100, room) == []
+
+
+def test_owner_path():
+    for path in "\\a\\b.txt", "\\a\\b.txt:stream", "\\a\\b.txt::$ATTRIBUTE_LIST", "\\a\\b.txt\\":
+        assert records.owner_path(path) == "\\a\\b.txt"
+    assert records.owner_path("\\") == ""
+
+
+def test_list_needs_clusters():
+    disk = Disk(130_799, [File("\\a.bin", [(0, 2003, 7000)], modified=5)])
+    file = disk.file("\\a.bin")
+    (moves, path, lcn, count), = split_up(disk, file, 43_764)
+    assert 940 < moves < 1000  # 970 on Windows
+    assert (path, count) == ("\\a.bin::$ATTRIBUTE_LIST", 1)
+    own = disk.file(path)
+    assert (own.extents, own.modified, own.movable) == ([(0, lcn, 1)], 5, True)
+    assert disk.free == 130_799 - 7001
+    assert disk.copy().gaps() == disk.gaps()
+    further = len(file.records)
+    assert further > 60
+    # It stays, and is not needed a second time.
+    disk.move(file, 80_000)
+    assert file.extents == [(0, 80_000, 7000)]
+    assert disk.copy().file("\\a.bin").records == file.records
+    assert split_up(disk, file, 43_764) == []
+    assert further == len(file.records)
+    disk.move(own, 100)
+    assert own.start == 100
+
+
+def test_long_list():
+    disk = Disk(524_015, [File("\\a.bin", [(0, 1417, 90_000)])])
+    taken = split_up(disk, disk.file("\\a.bin"), 174_836)
+    own = disk.file("\\a.bin::$ATTRIBUTE_LIST")
+    assert own.clusters == len(taken) == 8  # for 1022 records on Windows
+    assert disk.free == 524_015 - 90_008
+
+
+def disk_with_mft(free_records, reserved=0, blocked=False):
+    files = [File(MFT, [(0, 0, 64)], "system file"), File("\\a.bin", [(0, 1000, 700)])]
+    if blocked:
+        files.append(File("\\in the way", [(0, 69, 1)]))
+    return Disk(10_000, files, reserved=reserved, free_records=free_records)
+
+
+def test_mft_grows():
+    disk = disk_with_mft(3)
+    (_, path, lcn, count), = split_up(disk, disk.file("\\a.bin"), 5000)
+    assert (path, lcn, count) == (MFT, 64, 64)
+    assert disk.file(MFT).extents == [(0, 0, 128)]
+    assert disk.free_records == 3 + 256 - len(disk.file("\\a.bin").records)
+
+    disk = disk_with_mft(3, blocked=True)
+    taken = split_up(disk, disk.file("\\a.bin"), 5000)
+    assert taken[0][2:] == (64, 5)
+    assert disk.file(MFT).clusters == 128
+
+    disk = disk_with_mft(100)
+    assert split_up(disk, disk.file("\\a.bin"), 5000) == []
+
+
+def test_where_ntfs_takes_clusters():
+    # The zone behind the MFT is from 164 to 1164, with something in the way at 169.
+    files = [File(MFT, [(0, 100, 64)], "system file"), File("\\in the way", [(0, 169, 1)]),
+             File("\\a.bin", [(0, 1300, 700)]), File("\\b.bin", [(0, 2080, 700)])]
+    disk = Disk(8000, files, free_records=3)
+    (_, path, *_), *_ = split_up(disk, disk.file("\\a.bin"), 5000)
+    assert path == MFT
+    # First what is directly behind it, then the smallest gap outside of the zone
+    assert disk.file(MFT).extents == [(0, 100, 64 + 5), (69, 2000, 59)]
+    # Now the zone is behind that, and the first cluster of b.bin has made room.
+    disk = Disk(8000, disk.files, free_records=0)
+    split_up(disk, disk.file("\\b.bin"), 6000)
+    assert disk.file(MFT).extents[1] == (69, 2000, 59 + 22)
+
+
+def test_move_is_refused_without_space_for_the_mft():
+    disk = disk_with_mft(3)
+    file = disk.file("\\a.bin")
+    disk.reserved = disk.free - 63
+    moves = []
+    disk.on_move = lambda _, vcn, *_rest: moves.append(vcn)
+    with pytest.raises(MoveError, match="the MFT is full"):
+        split_up(disk, file, 5000)
+    assert len(file.records) == 3 and disk.free_records == 0
+    before = file.extents[:]
+    assert max(vcn + count for vcn, _, count in before) == 700
+    with pytest.raises(MoveError, match=r"only \d+$"):
+        disk.move(file, 9000, moves[-1] + 2, 1)
+    assert file.extents == before
+    assert disk.copy().gaps() == disk.gaps()
+    disk.reserved -= 1
+    disk.move(file, 9000, moves[-1] + 2, 1)
+    assert disk.file(MFT).clusters == 128
+    assert disk.available == 0
+
+
+def test_free_records_are_estimated():
+    files = [File(MFT, [(0, 0, 64)], "system file"), File("\\a", [(0, 64, 1)]),
+             File("\\a:stream", [(0, 65, 1)]),
+             File("\\b", [(i, 100 + 2 * i, 1) for i in range(1000)])]
+    disk = Disk(10_000, files)
+    further = len(disk.copy()._records(files[3]))
+    assert 3 <= further <= 5
+    assert disk.free_records == 256 - 24 - 3 - further
+    assert Disk(10_000, files[1:]).free_records is None
+    assert Disk(10_000, files[:2], record_size=4096).free_records == 64 - 24 - 2
 
 
 @pytest.mark.parametrize(("files", "message"), [
@@ -253,8 +413,13 @@ def test_files_written_by_programs():
             disk.append(file, lcn, count)
     with pytest.raises(DiskError, match="already a file"):
         disk.create("\\a")
+    file.records = [0, 20]
     disk.truncate(file, 25)
     assert file.extents == [(0, 0, 20), (20, 21, 5)]
+    assert file.records is None  # where they begin now has to be guessed
+    file.records = [0, 20]
+    disk.append(file, 26, 1)
+    assert file.records is None
     disk.truncate(file, 7)
     assert file.extents == [(0, 0, 7)]
     assert (file.clusters, disk.free) == (7, 91)
@@ -296,7 +461,7 @@ def test_new_files_go_to_the_smallest_known_gap():
     assert file.extents == [(0, 70, 12), (12, 1, 5)]
     # In several pieces if no gap is large enough
     assert volume.create("\\c", 27).extents == [(0, 6, 25), (25, 60, 2)]
-    with pytest.raises(DiskError, match="cannot add 2 clusters with 1 available"):
+    with pytest.raises(ValueError, match="cannot add 2 clusters with 1 available"):
         volume.extend(file, 2)
 
 
@@ -389,6 +554,22 @@ def test_algorithms_on_a_nearly_full_disk(name):
     assert trial.moves > 0
 
 
+@pytest.mark.parametrize("name", simulate.algorithm_names())
+@pytest.mark.parametrize("record_size", [1, 300])
+def test_algorithms_with_a_full_mft(name, record_size):
+    algorithm = simulate.load_algorithm(name)
+    original = make_disk(PROFILES["full"], 2 ** 27)
+    original = Disk(original.clusters, original.files, reserved=original.free - 200,
+                    record_size=record_size, free_records=0)
+    trial = run_trial(algorithm, original, measure(original, HDD), HDD)
+    assert trial.problem is None
+    if name in ("compact", "by_folder"):
+        assert trial.disk.file(MFT).clusters > original.file(MFT).clusters
+        assert trial.layout and trial.layout.fragmented == 0
+        if record_size == 1:
+            assert any(file.path.endswith(records.LIST) for file in trial.disk.files)
+
+
 @pytest.mark.parametrize("name", ["compact", "by_folder"])
 def test_arranging_again_changes_nothing(name):
     algorithm = simulate.load_algorithm(name)
@@ -410,6 +591,9 @@ def test_mistakes_are_found():
     def replace(disk):
         disk.delete(disk.file("\\B"))
 
+    def add(disk):
+        disk.append(disk.create("\\C"), 1, 1)
+
     def move_fixed(disk):
         disk.file("\\#").fixed = None
         disk.move(disk.file("\\#"), 1)
@@ -422,6 +606,7 @@ def test_mistakes_are_found():
         (endless, "still went on"),
         (cut_off, "no longer complete"),
         (replace, "not the same files"),
+        (add, "not the same files"),
         (move_fixed, "is no longer where it was"),
     ]:
         problem = try_out(run, drawing).problem
@@ -531,6 +716,7 @@ def test_puzzles_are_varied():
     assert any("#" in drawing for drawing in drawings)
     assert any(0 < make_puzzle(number).available < make_puzzle(number).free
                for number in range(300))
+    assert sum(make_puzzle(number).record_size == 1 for number in range(300)) > 30
     assert max(map(len, drawings)) > 100
     assert draw(make_puzzle(50)) == drawings[50]
 
@@ -546,12 +732,21 @@ def test_map_round_trip(tmp_path):
     ]
     write_map(path, Disk(20, files, 8192, reserved=3))
     disk = read_map(path)
+    assert (disk.record_size, disk.free_records) == (1024, None)
     assert (disk.clusters, disk.cluster_size, disk.reserved) == (20, 8192, 3)
     assert [
         (file.path, file.extents, file.fixed, file.modified, file.accessed) for file in disk.files
     ] == [(file.path, file.extents, file.fixed, file.modified, file.accessed) for file in files]
     with pytest.raises(FileExistsError):
         write_map(path, disk)
+
+
+def test_records_in_a_map(tmp_path):
+    path = tmp_path / "disk.map.gz"
+    files = [File(MFT, [(0, 0, 64)], "system file")]
+    write_map(path, Disk(100, files, record_size=4096, free_records=7))
+    disk = read_map(path)
+    assert (disk.record_size, disk.free_records) == (4096, 7)
 
 
 HEADER = '{"format": "defrag map", "version": 1, "cluster_size": 4096, "clusters": 9}\n'
@@ -861,6 +1056,14 @@ def test_make_consistent():
     disk, unknown = diskmap.make_consistent(files[:1], [(4, 16)], 20, 4096)
     assert unknown == 0
     assert [file.path for file in disk.files] == ["\\a"]
+
+
+def test_count_free_records():
+    # The first 24 are for system files, and the last ones are not records yet.
+    bitmap = bytes([0xFF, 0xFF, 0, 0b00000101, 0, 0xFF])
+    assert diskmap.count_free_records(bitmap, 40) == 6 + 8
+    assert diskmap.count_free_records(bitmap, 44) == 6 + 8
+    assert diskmap.count_free_records(bitmap, 20) == 0
 
 
 def test_diskmap_only_works_on_windows(capsys):

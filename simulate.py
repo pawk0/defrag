@@ -21,7 +21,7 @@ import re
 import sys
 from pathlib import Path
 
-from simulator.drawing import draw, overview, parse_drawing
+from simulator.drawing import draw, overview, parse_drawing, symbol
 from simulator.drives import DRIVES
 from simulator.generate import PROFILES, make_disk, make_puzzle
 from simulator.maps import MapError, read_map, write_map
@@ -143,18 +143,23 @@ def run_watch(args):
             disk = parse_drawing(args.disk)
         except ValueError as exc:
             raise Failure(exc) from exc
-    if disk.clusters > LARGEST_DRAWING or any(len(file.path.rpartition("\\")[2]) != 1
-                                              for file in disk.files):
+    if disk.clusters > LARGEST_DRAWING or any(
+        file.movable and len(file.path.rpartition("\\")[2]) != 1 for file in disk.files
+    ):
         raise Failure("only disks that can be drawn can be watched, but see show --after")
     print(draw(disk))
 
     def show_move(disk, file, _vcn, sources, lcn):
         source = ", ".join(str(start) for start, _ in sources)
-        print(f"{draw(disk)}  {file.path[-1]}: {sum(count for _, count in sources)} "
+        print(f"{draw(disk)}  {symbol(file)}: {sum(count for _, count in sources)} "
               f"from {source} to {lcn}")
 
+    def show_taken(disk, _file, _vcn, lcn, count):
+        print(f"{draw(disk)}  NTFS takes {count} at {lcn}")
+
     drive = DRIVES["hdd"]
-    trial = run_trial(algorithm, disk, measure(disk, drive), drive, show_move)
+    trial = run_trial(algorithm, disk, measure(disk, drive), drive, show_move,
+                      show_taken)
     if trial.problem:
         raise Failure(f"{name} failed: {trial.problem}")
     print(f"{trial.moves} moves of {trial.moved} clusters in total")

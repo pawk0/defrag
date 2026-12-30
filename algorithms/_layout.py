@@ -13,14 +13,21 @@ def arrange(disk, files):
     """Put each file in one piece directly behind the one before it.
 
     Files that cannot be moved, or are not in the list, are left where they are and the
-    others go around them.
+    others go around them. NTFS can take clusters in the meantime, for the MFT or for a list
+    of where the pieces of a file are. This then starts again, with the lists at the end.
+    What is in its place already stays there, so that is little work.
     """
-    if not disk.available:
-        return
-    targets = plan(disk, files)
-    for file in sorted(targets, key=targets.__getitem__):
-        if file.fragments > 1 or file.start != targets[file]:
-            place(disk, file, targets)
+    files = list(files)
+    while True:
+        known = set(disk.files)
+        free = disk.free
+        targets = plan(disk, files)
+        for file in sorted(targets, key=targets.__getitem__):
+            if not place(disk, file, targets):
+                break
+        if disk.free == free or not disk.available:
+            return
+        files += [file for file in disk.files if file not in known]
 
 
 def plan(disk, files):
@@ -65,18 +72,29 @@ def space_around(disk, files):
 
 
 def place(disk, file, targets):
-    """Move a file to its target, after moving whatever is there out of the way."""
+    """Move a file to its target, after moving whatever is there out of the way.
+
+    Returns False if that is not possible, because NTFS has taken clusters.
+    """
     target = targets[file]
-    # With less free space than that, the file has to be moved bit by bit.
-    step = disk.available
+    if file.fragments == 1 and file.start == target:
+        return True
+    step = file.clusters
     distance = file.start - target
     if file.fragments == 1 and file.clusters <= distance * MOST_STEPS:
         step = min(step, distance)  # each step frees the clusters for the next one
-    for vcn in range(0, file.clusters, step):
-        count = min(step, file.clusters - vcn)
-        clear(disk, file, target, vcn, count, targets)
+    vcn = 0
+    while vcn < file.clusters:
+        # With less free space than that, the file has to be moved bit by bit.
+        count = min(step, disk.available, file.clusters - vcn)
+        if not count or not clear(disk, file, target, vcn, count, targets):
+            return False
         for lcn, free in free_parts(disk, target + vcn, target + vcn + count):
+            if free > disk.available:
+                return False
             disk.move(file, lcn, lcn - target, free)
+        vcn += count
+    return file.fragments == 1
 
 
 def free_parts(disk, start, end):
@@ -89,7 +107,10 @@ def free_parts(disk, start, end):
 
 
 def clear(disk, file, target, vcn, count, targets):
-    """Free count clusters of the target, except for parts of the file that are in place."""
+    """Free count clusters of the target, except for parts of the file that are in place.
+
+    Returns False if there is something that cannot be moved, or no other space for it.
+    """
     lcn = start = target + vcn
     end = start + count
     while (extent := disk.next_extent(lcn)) and extent[2] < end:
@@ -97,18 +118,27 @@ def clear(disk, file, target, vcn, count, targets):
         if owner is file and owner_lcn - owner_vcn == target:
             lcn = owner_lcn + owner_count
             continue
-        if (owner is not file and owner.clusters <= disk.available
+        if not owner.movable or not disk.available:
+            return False
+        if (owner is not file and owner in targets and owner.clusters <= disk.available
                 and disk.is_free(targets[owner], owner.clusters)):
             disk.move(owner, targets[owner])  # straight to where it will go anyway
             continue
         first = max(owner_lcn, start)
         part = min(owner_lcn + owner_count, end) - first
         spot, space = find_space(disk, part, start, end)
-        disk.move(owner, spot, owner_vcn + first - owner_lcn, min(part, space))
+        if not space:
+            return False
+        disk.move(owner, spot, owner_vcn + first - owner_lcn,
+                  min(part, space, disk.available))
+    return True
 
 
 def find_space(disk, count, start, end):
-    """Return a gap outside of start to end, of at least count clusters if there is one."""
+    """Return a gap outside of start to end, of at least count clusters if there is one.
+
+    It has no clusters if all the free space is between start and end.
+    """
     # Far behind, so that it is not in the way again soon
     gap = disk.largest_gap()
     if gap[1] >= count and gap[0] >= end:
@@ -121,5 +151,5 @@ def find_space(disk, count, start, end):
         for first, last in ((lcn, min(lcn + length, start)), (max(lcn, end), lcn + length))
         if first < last
     ]
-    space, spot = max(parts)
+    space, spot = max(parts, default=(0, end))
     return spot, space
