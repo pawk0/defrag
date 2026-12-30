@@ -11,13 +11,11 @@ import os
 import re
 import subprocess
 import sys
-import time
 from ctypes import wintypes
 from pathlib import Path
 
 import pytest
 
-import diskmap
 import simulate
 import volumes
 from simulator.disk import MoveError, merge_extents
@@ -60,35 +58,16 @@ class MoveFileData(ctypes.Structure):
     ]
 
 
-def try_to_move(path, lcn, vcn, count):
-    """Ask Windows once to move part of a file. Return the error code or 0."""
+def windows_move(path, lcn, vcn, count):
+    """Move part of a file, as the simulator does with Disk.move."""
     k32 = volumes.load_kernel32()
     with volumes.open_volume(k32, DRIVE) as volume, volumes.open_handle(
         k32, str(path), FILE_READ_ATTRIBUTES | SYNCHRONIZE, FILE_FLAG_BACKUP_SEMANTICS,
     ) as handle:
         data = MoveFileData(handle, vcn, lcn, count)
-        return volumes.device_control(k32, volume, FSCTL_MOVE_FILE, data)[0]
-
-
-def windows_move(path, lcn, vcn, count):
-    """Move part of a file, as the simulator does with Disk.move.
-
-    Clusters that were freed a moment ago are free in the bitmap, but Windows can refuse to
-    use them at first. It is only asked again in that case, and not if anything is in the way.
-    """
-    give_up = time.monotonic() + 5
-    while error := try_to_move(path, lcn, vcn, count):
-        if (error != diskmap.ERROR_ACCESS_DENIED or time.monotonic() > give_up
-                or not is_free(lcn, count)):
+        error, _ = volumes.device_control(k32, volume, FSCTL_MOVE_FILE, data)
+        if error:
             raise ctypes.WinError(error)
-
-
-def is_free(lcn, count):
-    """Whether clusters are free according to the volume bitmap, without flushing it before"""
-    k32 = volumes.load_kernel32()
-    with volumes.open_volume(k32, DRIVE) as volume:
-        gaps, _ = volumes.scan_volume(k32, volume)
-    return any(start <= lcn and lcn + count <= start + length for start, length in gaps)
 
 
 def sha256(path):
@@ -484,8 +463,17 @@ def test_mft_grows_during_moves(work, map_disk):
     start, length = disk.largest_gap()
     moves, taken = split_up(disk, path, start + length // 2)
     assert {name for name, _ in taken} == {"\\$MFT"}
-    for move in moves:
-        windows_move(*move)
+    elsewhere = 0
+    for path, lcn, vcn, count in moves:
+        try:
+            windows_move(path, lcn + elsewhere, vcn, count)
+        except PermissionError:
+            # Without space behind the MFT, NTFS often continues it right after the last piece
+            # that was moved, where the next one should go.
+            assert not space_behind_it
+            assert map_disk("--names")[0].next_extent(lcn)[0].path == "\\$MFT"
+            elsewhere = -(length // 4)
+            windows_move(path, lcn + elsewhere, vcn, count)
     after, _ = map_disk("--names")
     assert after.file("\\$MFT").clusters == disk.file("\\$MFT").clusters == before + 64
     if space_behind_it:  # otherwise the simulator can only guess where the rest goes

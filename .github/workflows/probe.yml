@@ -12,17 +12,15 @@ permissions:
 
 jobs:
   volume:
-    name: ${{ matrix.probe }} ${{ matrix.copy }}
+    name: ${{ matrix.tests }} ${{ matrix.what }} ${{ matrix.copy }}
     runs-on: windows-latest
     timeout-minutes: 8
     strategy:
       fail-fast: false
       matrix:
-        probe: [suite]
-        copy: [1, 2, 3, 4, 5, 6]
-        include:
-          - {probe: minimal, copy: 1}
-          - {probe: minimal, copy: 2}
+        tests: [test_windows.py, probe_old_test.py]
+        what: [mft, blocked, all]
+        copy: [1, 2, 3]
     env:
       PYTHONUTF8: "1"
       DEFRAG_TEST_DRIVE: "T:"
@@ -42,4 +40,4 @@ jobs:
           diskpart /s "$env:RUNNER_TEMP\disk.txt"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Probe
-        run: uv run --locked --group test python tests/probe_windows.py ${{ matrix.probe }}
+        run: uv run --locked --group test python tests/probe_windows.py ${{ matrix.tests }} ${{ matrix.what }}
