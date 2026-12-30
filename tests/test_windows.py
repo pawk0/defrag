@@ -710,6 +710,7 @@ def leave_free(filler, clusters):
 @pytest.mark.parametrize(("available", "accepted"), [(64, False), (65, True)])
 def test_space_for_the_mft_and_a_list(work, map_disk, available, accepted):
     """In one move, the MFT has to grow by 64 clusters and the list of a file needs one."""
+    remount()  # or moves can be refused at first, which can change how full the records are
     work.spare_records()
     path = work.write("a.bin", 7000)
     own = path_in_map(path)
