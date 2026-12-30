@@ -636,6 +636,120 @@ def probe_map():
     cleanup(base)
 
 
+# 4: everything that is needed to find the rule, for replaying it elsewhere
+
+def dump(kind, name, extents, begins, moves):
+    import json
+    print("TRACE", json.dumps([kind, name, extents, begins], separators=(",", ":")))
+    for at in range(0, len(moves), 60):
+        print("MOVES", json.dumps(moves[at:at + 60], separators=(",", ":")))
+
+
+def probe_trace():
+    rng = random.Random(11)
+    base = folder("trace")
+    began = time.perf_counter()
+    for trial in range(48):
+        if time.perf_counter() - began > 240:
+            break
+        kind = ("random", "by hand", "whole", "random parts")[trial % 4]
+        path = base / f"{trial}.bin"
+        if kind.startswith("random"):
+            write(path, 5000)
+        else:
+            write_in_pieces(path, base / f"{trial} spacer.bin", rng.randint(250, 900), rng)
+        disk = take()
+        file = disk.file(in_map(path))
+        extents = file.extents[:]
+        begins = last = starts(path)
+        start = disk.largest_gap()[0]
+        moves = []
+        with handles(path) as move:
+            if kind == "whole":
+                plan = [(start + 20, 0, file.clusters)]
+            elif kind == "by hand":
+                plan = [(start + 20 + vcn, vcn, count) for vcn, _, count in extents]
+            else:
+                plan = []
+                for _ in range(700):
+                    count = 1 if kind == "random" else rng.choice([1, 1, 2, 5, 40])
+                    plan.append((start + rng.choice([20, 3000, 90000]) + rng.randrange(25000),
+                                 rng.randrange(5000 - count), count))
+            for lcn, vcn, count in plan:
+                error = move(lcn, vcn, count)
+                now = starts(path)
+                moves.append([lcn, vcn, count, error] + ([now] if now != last else []))
+                last = now
+        dump(kind, path.name, extents, begins, moves)
+        with open_mft() as mft:
+            used = [(struct.unpack_from("<I", mft.record(number)[1], 0x18)[0],
+                     [(a.first, a.length, a.content, a.runs) for a in attributes(mft.record(number)[1])])
+                    for number, first in mft.in_use().items() if first == number_of(path)]
+        print("USED", used[:8])
+        print("END", take().file(in_map(path)).extents == [] or len(take().file(in_map(path)).extents))
+        path.unlink()
+        with contextlib.suppress(FileNotFoundError):
+            (base / f"{trial} spacer.bin").unlink()
+        flush()
+    cleanup(base)
+
+
+# 2 and 3: is the size of the first record what the layout says? C: is only read.
+
+def probe_system():
+    sizes = {}
+    original = diskmap.parse_stream
+
+    def spy(buffer, start, fields):
+        stream = original(buffer, start, fields)
+        stream.size = fields[5]
+        return stream
+    diskmap.parse_stream = spy
+    differences = collections.Counter()
+    examples = collections.defaultdict(list)
+    checked = 0
+
+    def up(value):
+        return -(-value // 8) * 8
+    with volumes.open_volume(K32, "C:") as volume:
+        mft = Mft(volume)
+        for position, entry in enumerate(diskmap.read_layout(K32, volume)):
+            if position % 5 or entry.record < 24:
+                continue
+            number, data = mft.record(entry.record)
+            if number != entry.record:
+                continue
+            real = list(attributes(data))
+            if any(a.kind == 0x20 for a in real):
+                continue
+            size = 56 + 8
+            odd = []
+            for _, name, _ in entry.names:
+                size += up(24 + 66 + 2 * len(name))
+            for s in entry.streams:
+                if s.type in (0x30,):
+                    continue
+                name = (s.identifier + "::").split(":")[1]
+                named = up(2 * len(name))
+                if s.extents or s.has_holes:
+                    head = 72 if s.attribute_flags & diskmap.COMPRESSED_OR_SPARSE else 64
+                    size += head + named + up(records.extents_size(s.extents))
+                else:
+                    size += up(24 + named + s.size)
+                odd.append((hex(s.type), len(name), s.size, len(s.extents), s.attribute_flags))
+            used = struct.unpack_from("<I", data, 0x18)[0]
+            checked += 1
+            difference = used - size
+            differences[difference] += 1
+            if difference and len(examples[difference]) < 2:
+                examples[difference].append((used, size, [len(n[1]) for n in entry.names], odd,
+                                             [(hex(a.kind), a.resident, a.length, a.content) for a in real]))
+    print(f"  {checked} records checked, real minus computed: {differences.most_common(12)}")
+    for difference, _ in differences.most_common(9):
+        for example in examples[difference]:
+            print("   ", difference, example)
+
+
 def main():
     if sys.argv[1] != "system":
         assert "DEFRAGTEST" in tw.run("cmd", "/c", "vol", DRIVE).stdout
