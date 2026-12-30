@@ -18,14 +18,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {probe: holes1, size: 512}
-          - {probe: holes2, size: 512}
-          - {probe: holes3, size: 512}
-          - {probe: usage1, size: 512}
-          - {probe: usage2, size: 512}
-          - {probe: usage3, size: 512}
-          - {probe: usage4, size: 512}
-          - {probe: large, size: 32768}
+          - {probe: "system 0 1 2 3 4 5 6 7", size: 512}
+          - {probe: "system 0 1", size: 4096}
+          - {probe: "busy 0 1 2 3 4 5 6 7", size: 512}
+          - {probe: "busy 0 1", size: 4096}
+          - {probe: "media 0 1 2 3 4 5 6 7", size: 512}
+          - {probe: "media 0 1", size: 4096}
+          - {probe: "full 0 1 2 3 4 5 6 7", size: 512}
+          - {probe: "full 0 1", size: 4096}
     env:
       PYTHONUTF8: "1"
       DEFRAG_TEST_DRIVE: "T:"

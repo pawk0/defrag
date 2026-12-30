@@ -11,8 +11,6 @@ from operator import itemgetter
 
 from simulator.runs import Gaps, Runs
 
-TINY_GAP = 16  # clusters; shorter ones are not used for new files at first
-
 # How Windows carries out a move, as measured on Windows Server 2025
 PIECE_BYTES = 2 ** 20  # it moves at most this much at once
 MOST_WAITS = 10  # how often it waits in one move for clusters that this move has freed
@@ -329,40 +327,35 @@ class Disk:
         self._gaps.add(lcn, count)
 
     # What other programs do to a volume. Not for algorithms, which could not do this to
-    # someone's files either.
+    # someone's files either. Where Windows puts new files is in ntfs.py.
 
-    def create(self, path, count, modified=0, accessed=0):
-        """Add a file where Windows would roughly put it."""
+    def create(self, path, modified=0, accessed=0):
+        """Add a file without clusters. It has to get some before anything else is done."""
         if path in self._files:
             raise DiskError(f"there is already a file called {path}")
         file = self._files[path] = File(path, [], None, modified, accessed)
-        self.extend(file, count)
         return file
 
-    def extend(self, file, count):
-        """Make a file larger, directly behind its end if there is space.
+    def append(self, file, lcn, count):
+        """Make a file larger by free clusters that start at lcn."""
+        if count < 1 or not self.is_free(lcn, count):
+            raise DiskError(f"clusters {lcn}-{lcn + count - 1} are not all free")
+        old = file.extents[-1:]
+        end = old[0][0] + old[0][2] if old else 0
+        new = merge_extents([*old, (end, lcn, count)])
+        self._replace_extents(file, max(len(file.extents) - 1, 0), old, new)
+        self._take(lcn, count)
+        file.clusters += count
 
-        Otherwise the new part goes to the smallest gap that is large enough, or to the
-        largest gaps if none is. NTFS does not keep track of tiny gaps, so they stay
-        unused until there is nothing else.
-        """
-        if not 0 < count <= self.free:
-            raise DiskError(f"cannot add {count} clusters with {self.free} free")
-        while count:
-            gap = None
-            if file.extents:
-                gap = self.first_gap(1, sum(file.extents[-1][1:]))
-                if gap and gap[0] != sum(file.extents[-1][1:]):
-                    gap = None
-            gap = gap or self.best_gap(max(count, TINY_GAP)) or self.largest_gap()
-            assert gap
-            piece = min(count, gap[1])
-            old = file.extents[-1:]
-            new = merge_extents([*old, (file.clusters, gap[0], piece)])
-            self._replace_extents(file, max(len(file.extents) - 1, 0), old, new)
-            self._take(gap[0], piece)
-            file.clusters += piece
-            count -= piece
+    def truncate(self, file, count):
+        """Free the clusters of a file after the first ones."""
+        while file.clusters > count:
+            vcn, lcn, length = old = file.extents[-1]
+            keep = max(length - (file.clusters - count), 0)
+            self._replace_extents(file, len(file.extents) - 1, [old],
+                                  [(vcn, lcn, keep)] if keep else [])
+            self._release(lcn + keep, length - keep)
+            file.clusters -= length - keep
 
     def delete(self, file):
         del self._files[file.path]

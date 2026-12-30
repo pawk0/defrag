@@ -6,6 +6,7 @@ from itertools import pairwise
 
 from simulator.disk import Disk, File
 from simulator.drawing import FIXED, NAMES
+from simulator.ntfs import Ntfs
 
 KIB, MIB, GIB = 1024, 1024 ** 2, 1024 ** 3
 CLUSTER_SIZE = 4096
@@ -46,8 +47,9 @@ PROFILES = {
 class Usage:
     """Writes and deletes files the way programs do."""
 
-    def __init__(self, disk, profile, rng):
-        self.disk = disk
+    def __init__(self, volume, profile, rng):
+        self.volume = volume
+        self.disk = volume.disk
         self.profile = profile
         self.rng = rng
         self.folders = [("", None, [])]  # (path, index, files); the root has no index here
@@ -62,23 +64,24 @@ class Usage:
         if rng.random() < 1 / profile.folder_files:
             parent = rng.choice(self.folders)[0]
             path = f"{parent}\\folder{self.next_name()}"
-            self.folders.append((path, self.disk.create(f"{path}\\", 1), []))
+            self.folders.append((path, self.volume.create(f"{path}\\", 1), []))
             if not self.disk.free:
                 return
         # A single file must not decide what the whole disk looks like.
         clusters = min(int(size / CLUSTER_SIZE), self.disk.clusters // 20, self.disk.free)
         clusters = max(clusters, 1)
-        first = min(clusters, 16) if rng.random() < profile.growing else clusters
+        growing = rng.random() < profile.growing
+        first = min(clusters, 16) if growing else clusters
         path, index, files = rng.choice(self.folders)
         # Accessed at some point between being written and today
         modified = FIRST_DAY + self.names * 60
-        file = self.disk.create(f"{path}\\{self.next_name()}.bin", first, modified,
-                                modified + int(rng.random() ** 3 * 10_000_000))
+        file = self.volume.create(f"{path}\\{self.next_name()}.bin", first, growing, modified,
+                                  modified + int(rng.random() ** 3 * 10_000_000))
         self.written += first
         self.files += 1
         files.append(file)
         if index and len(files) % FILES_PER_INDEX_CLUSTER == 0 and self.disk.free:
-            self.disk.extend(index, 1)
+            self.volume.extend(index, 1)
         if clusters > first:
             # Large files are written in larger pieces.
             self.growing.append([file, clusters - first, max(clusters // 50, 16)])
@@ -93,7 +96,7 @@ class Usage:
         file, missing, step = entry
         piece = min(missing, step * self.rng.randint(1, 4), self.disk.free)
         if piece:
-            self.disk.extend(file, piece)
+            self.volume.extend(file, piece, bit_by_bit=True)
             self.written += piece
             entry[1] -= piece
         if not piece or not entry[1]:
@@ -118,7 +121,7 @@ class Usage:
             else:
                 doomed = [self.rng.choice(files)]
             for file in doomed:
-                self.disk.delete(file)
+                self.volume.delete(file)
                 files.remove(file)
                 self.files -= 1
                 # This may have been one that was still being written.
@@ -126,21 +129,25 @@ class Usage:
 
 
 def system_files(clusters, profile):
-    """Return the files that a volume has from the start and that stay where they are."""
+    """Return the files that a volume has from the start and that stay where they are.
+
+    The $MFT is the last one, as NTFS keeps the space behind it free for as long as it can.
+    """
     mft_start = MFT_START if clusters > 2 * MFT_START else clusters // 3
     mean_file = 2.718 ** (profile.spread ** 2 / 2) * profile.typical_file
     files = clusters * CLUSTER_SIZE / mean_file
     sizes = [
-        ("$MFT", int(files * KIB / CLUSTER_SIZE) + 64),
+        ("pagefile.sys", int(clusters * profile.page_file)),
         ("$LogFile", min(clusters // 100 + 1, 64 * MIB // CLUSTER_SIZE)),
         ("$Bitmap", clusters // 8 // CLUSTER_SIZE + 1),
-        ("pagefile.sys", int(clusters * profile.page_file)),
+        ("$MFT", int(files * KIB / CLUSTER_SIZE) + 64),
     ]
     system = [File("\\$Boot", [(0, 0, 2)], SYSTEM_FILE)]
+    lcn = mft_start - sum(count for _, count in sizes[:-1])
     for name, count in sizes:
         if count:
-            system.append(File(f"\\{name}", [(0, mft_start, count)], SYSTEM_FILE))
-            mft_start += count
+            system.append(File(f"\\{name}", [(0, lcn, count)], SYSTEM_FILE))
+            lcn += count
     return system
 
 
@@ -149,13 +156,19 @@ def make_disk(profile, size=None, full=None, seed=0):
     clusters = (size or profile.size) // CLUSTER_SIZE
     used = int(clusters * (profile.full if full is None else full))
     disk = Disk(clusters, system_files(clusters, profile), CLUSTER_SIZE)
-    usage = Usage(disk, profile, random.Random(seed))
+    use(Ntfs(disk), profile, used, seed)
+    return disk
+
+
+def use(volume, profile, used, seed=0):
+    """Write and delete files as a profile describes, until used clusters are in use."""
+    usage = Usage(volume, profile, random.Random(seed))
     usage.fill(used)
     # There are no files if the system files alone take more than that.
     while usage.files and usage.written < used * (1 + profile.turnover):
         usage.clean_up(int(used * 0.85))
+        volume.restart()
         usage.fill(used)
-    return disk
 
 
 def make_puzzle(number):
