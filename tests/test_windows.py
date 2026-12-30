@@ -333,8 +333,9 @@ def test_large_files_are_moved_in_pieces(work, map_disk):
     for distance, accepted in [
         (100, False),
         (255, False),
-        (256, False),  # after most of it has been moved
-        (300, True),
+        (256, False),  # after most of it has been moved, as is the next one
+        (300, False),
+        (512, True),
         (1000, True),
         (-300, False),
         (-2999, False),

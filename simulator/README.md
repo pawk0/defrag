@@ -123,8 +123,7 @@ the outcome. Two things are easy to miss:
 - Windows moves at most 1 MiB at once, one piece after the other, and stops at the first one
   whose target is not free. The move has failed then, but the pieces before it are in their
   new place. As each piece also frees clusters for later ones, a file can be moved towards the
-  start of the disk by less than its size, if it is by at least 1 MiB and about a tenth of
-  the size.
+  start of the disk by less than its size, but not by less than 1 MiB or about a tenth of it.
 - Windows keeps some of the free space for itself: 4 MiB on a new volume, and 17 MiB on a
   system drive in use. A map contains how much it was. If nothing else is free, Windows
   refuses all moves, and with less than 1 MiB more, a piece can only be as large as that.
