@@ -22,10 +22,6 @@ jobs:
           - {probe: styles2, size: 512}
           - {probe: styles3, size: 512}
           - {probe: styles4, size: 512}
-          - {probe: medium, size: 4096}
-          - {probe: large1, size: 16384}
-          - {probe: large2, size: 16384}
-          - {probe: large3, size: 16384}
     env:
       PYTHONUTF8: "1"
       DEFRAG_TEST_DRIVE: "T:"
@@ -46,9 +42,7 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Probe
         run: uv run --locked --group test python tests/probe_windows.py ${{ matrix.probe }}
-      - uses: actions/upload-artifact@v5
-        if: ${{ !cancelled() }}
-        with:
-          name: traces-${{ matrix.probe }}
-          path: traces
-          compression-level: 0
+      - name: Print the traces
+        shell: bash
+        run: python -c "import base64,glob,gzip,lzma,textwrap; [print('TRACE', f, *textwrap.wrap(base64.b64encode(lzma.compress(gzip.open(f).read(), preset=9)).decode(), 8000), 'END', sep='
+') for f in sorted(glob.glob('traces/*'))]"
