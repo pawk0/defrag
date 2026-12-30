@@ -5,7 +5,7 @@ the number of a cluster within a file, an extent is (vcn, lcn, cluster count) an
 is (first cluster, cluster count).
 """
 
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from contextlib import suppress
 from itertools import pairwise
 from operator import itemgetter
@@ -66,7 +66,7 @@ class File:
         # records.py. Empty if they are all in the first one, None if Disk has to guess.
         self.records = None
         # (bytes, bytes in the list) of what else is in that first one, see records.Records.
-        # None if it is just one name, the one in the path.
+        # The same for all streams of a file. None if it is just one name, the one in the path.
         self.others = others
 
     def __repr__(self):
@@ -256,7 +256,7 @@ class Disk:
             self._settle_records(file)
         problem = None
         if (self.is_free(lcn, count) and min(count, self._piece) <= self.available
-                and (small or self._stays_in_first_record(file))):
+                and (small or self._fits_in_records(file, vcn, vcn + count))):
             # The pieces do the same.
             sources = self._move_at_once(file, lcn, vcn, count)
         else:
@@ -428,16 +428,24 @@ class Disk:
         streams = self._streams(file)
         if any(own.records is None for own in streams):
             now = self._look_up_records(file)
-            now.make_room()
+            now.make_room(list_stays=True)
             for own in streams:
                 own.records = now.starts[own.path]
 
-    def _stays_in_first_record(self, file):
-        """Is there space for the extents of a file in its first record, whatever is moved?"""
-        if file.records:
-            return False
-        most = (len(file.extents) + 2) * records.LONGEST_RUN + 1
-        return most <= self._look_up_records(file).room_in_first(file.path)
+    def _fits_in_records(self, file, start, end):
+        """Is there space in the records for whatever a move between two VCNs leads to?"""
+        # In between there can be two more extents, and the one after them can need more bytes.
+        most = 3 * records.LONGEST_RUN
+        if not file.records:
+            now = self._look_up_records(file)
+            return now.contents[file.path] + most <= now.room_in_first(file.path)
+        room = records.room_for_extents(self.record_size, len(records.stream_name(file.path)))
+        first = bisect_right(file.records, start) - 1
+        last = bisect_right(file.records, end)
+        return all(
+            records.extents_size(records.extents_in_record(file.extents, file.records, i)) + most
+            <= room for i in range(first, last)
+        )
 
     @property
     def _mft_step(self):
@@ -457,6 +465,9 @@ class Disk:
         now.split_full(file.path, changed)
         now.make_room()
         added = now.further - before
+        if file.records and not added:  # so the first record is the same as before
+            file.records = now.starts[file.path]
+            return None
         path = records.owner_path(file.path) + records.LIST
         for_mft = for_list = 0
         free_records = self.free_records

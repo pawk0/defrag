@@ -179,8 +179,11 @@ class Records:
         return max(capacity(self.size) - used - extents_attribute_size(0, self.names[path]),
                    SMALLEST_ROOM)
 
-    def make_room(self):
-        """Move the largest parts out of the first record until the rest fits in it."""
+    def make_room(self, list_stays=False):
+        """Move the largest parts out of the first record until the rest fits in it.
+
+        list_stays says that the list is known to have no clusters, or to have them.
+        """
         while True:
             inside = self._inside()
             used = self.others[0] + self._list_size + sum(inside.values())
@@ -188,7 +191,7 @@ class Records:
                 return
             large = [path for path in inside if self.contents[path] > SMALLEST_ROOM]
             largest = max(large, key=inside.__getitem__, default=None)
-            if self.further and not self.list_has_clusters and (
+            if self.further and not self.list_has_clusters and not list_stays and (
                 largest is None or self._list_size >= inside[largest]
             ):
                 self.list_has_clusters = True

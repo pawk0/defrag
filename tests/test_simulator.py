@@ -344,6 +344,39 @@ def test_half_of_a_record_can_go_to_the_next(in_next, expected):
     assert own.starts == {"\\a": expected}
 
 
+def test_moves_that_are_simulated_at_once(monkeypatch):
+    rng = random.Random(4)
+    at_once = 0
+    for number in range(40):
+        extents = []
+        lcn = 1000
+        for _ in range(rng.choice([3, 40, 230, 300, 700])):
+            count = rng.choice([1, 1, 2, 40])
+            extents.append((sum(extents[-1][::2]) if extents else 0, lcn, count))
+            lcn += count + rng.choice([1, 100, 300])
+        others = rng.choice([None, (344, 96), (720, 224)])
+        stream = [(2 * i, 500_000 + 5 * i, 2) for i in range(rng.choice([1, 200]))]
+        files = [File("\\a", extents, others=others), File("\\a:s", stream, others=others)]
+        disk = Disk(1_000_000, files[:rng.choice([1, 2])], free_records=100)
+        in_pieces = disk.copy()
+        with monkeypatch.context() as patch:
+            patch.setattr(in_pieces, "_is_small", lambda _: False)
+            patch.setattr(in_pieces, "_fits_in_records", lambda *_: False)
+            for _ in range(20):
+                file = rng.choice([own for own in disk.files if not own.path.endswith(records.LIST)])
+                vcn = rng.randrange(file.clusters)
+                count = min(rng.choice([1, 3, 500]), file.clusters - vcn)
+                lcn = rng.randrange(600_000, 990_000)
+                if disk.is_free(lcn, count):
+                    at_once += disk._fits_in_records(file, vcn, vcn + count)
+                    disk.move(file, lcn, vcn, count)
+                    in_pieces.move(in_pieces.file(file.path), lcn, vcn, count)
+        assert disk.gaps() == in_pieces.gaps(), number
+        assert [(file.path, file.extents, file.records or []) for file in disk.files] == [
+            (file.path, file.extents, file.records or []) for file in in_pieces.files], number
+    assert at_once > 100
+
+
 def test_a_move_is_like_moving_one_piece_after_the_other():
     rng = random.Random(3)
     further = 0

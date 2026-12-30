@@ -191,6 +191,8 @@ class Workspace:
         """Check and delete a file, so that its tiny gaps are not left for the next test."""
         assert sha256(path) == self.hashes.pop(path)
         path.unlink()
+        run("fsutil", "volume", "flush", DRIVE)
+        time.sleep(1)  # see patient_move
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -623,14 +625,14 @@ def test_mft_grows_during_moves(work, map_disk):
     elsewhere = 0
     for path, lcn, vcn, count in moves:
         try:
-            windows_move(path, lcn + elsewhere, vcn, count)
+            patient_move(path, lcn + elsewhere, vcn, count)
         except PermissionError:
             # Without space behind the MFT, NTFS often continues it right after the last piece
             # that was moved, where the next one should go.
             assert not space_behind_it
             assert map_disk("--names")[0].next_extent(lcn)[0].path == "\\$MFT"
             elsewhere = -(length // 4)
-            windows_move(path, lcn + elsewhere, vcn, count)
+            patient_move(path, lcn + elsewhere, vcn, count)
     after, _ = map_disk("--names")
     assert after.file("\\$MFT").clusters == disk.file("\\$MFT").clusters == before + 64
     if space_behind_it:  # otherwise the simulator can only guess where the rest goes

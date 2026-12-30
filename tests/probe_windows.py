@@ -69,17 +69,29 @@ def main():
     failed = False
     name, *seeds = sys.argv[1:]
     if name == "test":  # does it always pass? Each time on a new volume
+        import os
+        import subprocess
+        code = Path(os.environ["CODE_DIR"])
+        script = code / "tests" / "test_windows.py"
+        text = script.read_text(encoding="utf-8")
+        line = "    assert gaps == pytest.approx(real_gaps, rel=0.6)"
+        assert line in text
+        script.write_text(text.replace(line, "    with open(os.environ['GAPS_LOG'], 'a') as log:\n"
+                                       "        print('GAPS', name, gaps, real_gaps, file=log)\n" + line),
+                          encoding="utf-8")
+        os.environ["GAPS_LOG"] = str(Path("gaps.txt").resolve())
         began = time.perf_counter()
         results = []
         while time.perf_counter() - began < 480:
             reformat()
-            output = tw.run(sys.executable, "-m", "pytest", "-q", "--durations=6",
-                            "tests/test_windows.py", *(seed.replace("_or_", " or ") for seed in seeds)).stdout
+            output = subprocess.run([sys.executable, "-m", "pytest", "-q", "tests/test_windows.py", *seeds],
+                                    cwd=code, capture_output=True, encoding="utf-8", errors="replace").stdout
             results.append(output.strip().splitlines()[-1])
             print("RESULT", results[-1], flush=True)
-            if "failed" in results[-1] or len(results) == 1:
-                print(output[-9000:], flush=True)
-        sys.exit(any("failed" in result for result in results))
+            if "failed" in results[-1]:
+                print(output[-6000:], flush=True)
+        print(Path("gaps.txt").read_text())
+        return
     rows = []
     for seed in seeds:
         try:

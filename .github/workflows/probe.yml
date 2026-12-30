@@ -16,23 +16,29 @@ concurrency:
 
 jobs:
   volume:
-    name: ${{ matrix.probes }} (${{ matrix.unit }})
+    name: ${{ matrix.probes }} (${{ matrix.code }} ${{ matrix.part }})
     runs-on: windows-latest
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
         include:
-          - {unit: 4096, size: 4096, probes: "test", type: "vhdx", part: 0}
-          - {unit: 4096, size: 4096, probes: "test", type: "vhdx", part: 1}
-          - {unit: 4096, size: 4096, probes: "test", type: "vhdx", part: 2}
-          - {unit: 4096, size: 4096, probes: "test -k list_or_streams_or_for_a_while_or_space_for", type: "vhdx", part: 3}
-          - {unit: 4096, size: 4096, probes: "test -k list_or_streams_or_for_a_while_or_space_for", type: "vhdx", part: 4}
+          - {unit: 4096, size: 4096, probes: "test", type: "vhdx", code: ".", part: 0}
+          - {unit: 4096, size: 4096, probes: "test", type: "vhdx", code: ".", part: 1}
+          - {unit: 4096, size: 4096, probes: "test", type: "vhdx", code: ".", part: 2}
+          - {unit: 4096, size: 4096, probes: "test", type: "vhdx", code: ".", part: 3}
+          - {unit: 4096, size: 4096, probes: "test", type: "vhdx", code: "main-copy", part: 0}
+          - {unit: 4096, size: 4096, probes: "test", type: "vhdx", code: "main-copy", part: 1}
+          - {unit: 4096, size: 4096, probes: "test", type: "vhdx", code: "main-copy", part: 2}
+          - {unit: 4096, size: 4096, probes: "test", type: "vhdx", code: "main-copy", part: 3}
     env:
       PYTHONUTF8: "1"
       DEFRAG_TEST_DRIVE: "T:"
+      CODE_DIR: "${{ matrix.code }}"
     steps:
       - uses: actions/checkout@v5
+      - uses: actions/checkout@v5
+        with: {ref: main, path: main-copy}
       - uses: astral-sh/setup-uv@v7
       - name: Create a throwaway virtual disk
         shell: pwsh
