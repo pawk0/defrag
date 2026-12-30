@@ -12,5 +12,5 @@ def run(disk):
     files = [file for file in disk.files if file.movable and file.fragments == 1]
     for file in sorted(files, key=lambda file: file.start, reverse=True):
         gap = disk.first_gap(file.clusters)
-        if gap and gap[0] < file.start:
+        if gap and gap[0] < file.start and file.clusters <= disk.available:
             disk.move(file, gap[0])

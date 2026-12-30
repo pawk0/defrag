@@ -153,14 +153,15 @@ def replay(disk, moves):
     """
     clusters = clusters_of(disk)
     for path, vcn, sources, target in moves:
-        old = [lcn + i for lcn, count in sources for i in range(count)]
-        for i, lcn in enumerate(old):
-            if clusters[lcn] != (path, vcn + i) or clusters[target + i] is not None:
-                raise DiskError(f"{path} was moved in a way that Windows would refuse")
-        for i, lcn in enumerate(old):
-            clusters[target + i] = clusters[lcn]
-        for lcn in old:
-            clusters[lcn] = None
+        for start, count in sources:
+            for i in range(count):
+                if clusters[start + i] != (path, vcn + i) or clusters[target + i] is not None:
+                    raise DiskError(f"{path} was moved in a way that Windows would refuse")
+            for i in range(count):
+                clusters[target + i] = clusters[start + i]
+                clusters[start + i] = None
+            vcn += count
+            target += count
     return clusters
 
 

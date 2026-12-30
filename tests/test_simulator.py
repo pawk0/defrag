@@ -6,6 +6,7 @@ import gzip
 import io
 import random
 import struct
+from contextlib import suppress
 from types import SimpleNamespace
 
 import pytest
@@ -132,6 +133,75 @@ def test_move_is_refused(move, message):
     assert draw(disk) == "AA..B#..."
 
 
+@pytest.mark.parametrize(("before", "lcn", "after"), [
+    # Each piece frees clusters for the next one, so a file can overlap where it was.
+    ("..AAAAA.", 0, "AAAAA..."),
+    (".AAAA...", 0, None),  # but not by less than a piece
+    ("AAAA....", 2, None),  # and not towards the end of the disk
+    # The pieces before the one that is refused have been moved.
+    ("AAAA..B.", 4, "..AAAAB."),
+    ("AAAA...", 4, "..AAAA."),  # past the end of the disk
+    ("A.A....B", 6, "..A...AB"),  # a piece also ends where the file continues elsewhere
+])
+def test_move_in_pieces(before, lcn, after):
+    disk = parse_drawing(before)
+    disk.cluster_size = 2 ** 19  # so that 1 MiB is 2 clusters
+    moves = []
+    disk.on_move = lambda file, *move: moves.append((file.path, *move))
+    if after == "AAAAA...":
+        disk.move(disk.file("\\A"), lcn)
+    else:
+        with pytest.raises(MoveError, match="have been moved" if after else "not all free$"):
+            disk.move(disk.file("\\A"), lcn)
+    assert draw(disk) == (after or before)
+    assert disk.gaps() == parse_drawing(after or before).gaps()
+    assert len(moves) == bool(after)
+    assert replay(parse_drawing(before), moves) == clusters_of(disk)
+
+
+def test_file_can_overlap_itself_by_only_so_much():
+    disk = parse_drawing("." + "A" * 11 + "#." + "B" * 12)
+    disk.cluster_size = 2 ** 20  # so that 1 MiB is 1 cluster
+    disk.move(disk.file("\\A"), 0)
+    with pytest.raises(MoveError, match="by too much; the first 11 have been moved"):
+        disk.move(disk.file("\\B"), 13)
+    assert draw(disk) == "A" * 11 + ".#" + "B" * 11 + ".B"
+
+
+def test_space_that_windows_keeps():
+    disk = parse_drawing("AAB.C.C...")
+    assert disk.available == disk.free == 5
+    disk.reserved = 4
+    assert disk.copy().available == 1
+    with pytest.raises(MoveError, match="Windows keeps 4 clusters free and there are only 5$"):
+        disk.move(disk.file("\\A"), 7)
+    assert draw(disk) == "AAB.C.C..."
+    disk.move(disk.file("\\A"), 3, 1, 1)
+    disk.move(disk.file("\\C"), 8)  # both pieces are small enough
+    assert draw(disk) == "A.BA....CC"
+    disk.reserved = 6
+    assert disk.available == 0
+    with pytest.raises(MoveError, match="Windows keeps 6"):
+        disk.move(disk.file("\\B"), 1)
+
+    disk = parse_drawing("AAA....")
+    disk.cluster_size = 2 ** 20
+    disk.reserved = 3
+    disk.move(disk.file("\\A"), 4)  # there only has to be space for 1 MiB
+    assert draw(disk) == "....AAA"
+
+
+@pytest.mark.parametrize(("clusters", "cluster_size", "reserved"), [
+    (2527, 4096, 0),
+    (4063, 4096, 1024),
+    (2 ** 28, 4096, 1024),
+    (522111, 512, 8192),
+    (2039, 2 ** 21, 2),
+])
+def test_usual_reserve(clusters, cluster_size, reserved):
+    assert Disk(clusters, [], cluster_size).reserved == reserved
+
+
 def test_move_of_a_file_from_another_disk_is_refused():
     disk = parse_drawing("A.")
     with pytest.raises(MoveError, match="not a file on this disk"):
@@ -142,6 +212,7 @@ def test_random_moves_match_moving_single_clusters():
     rng = random.Random(0)
     for number in range(150):
         original = make_puzzle(number)
+        original.cluster_size = 2 ** rng.choice([12, 18, 20])  # 1 MiB is 256, 4 or 1 clusters
         disk = original.copy()
         files = [file for file in disk.files if file.movable]
         moves = []
@@ -150,8 +221,9 @@ def test_random_moves_match_moving_single_clusters():
             file = rng.choice(files)
             start, length = rng.choice(disk.gaps())
             vcn = rng.randrange(file.clusters)
-            count = rng.randint(1, min(file.clusters - vcn, length))
-            disk.move(file, start + rng.randint(0, length - count), vcn, count)
+            count = rng.randint(1, file.clusters - vcn)
+            with suppress(MoveError):
+                disk.move(file, start + rng.randrange(length), vcn, count)
             assert find_damage(original, disk) is None
         assert replay(original, moves) == clusters_of(disk)
 
@@ -219,6 +291,20 @@ def test_what_algorithms_do(name, before, after):
     disk = parse_drawing(before)
     simulate.load_algorithm(name).run(disk)
     assert draw(disk) == after
+
+
+@pytest.mark.parametrize("name", simulate.algorithm_names())
+def test_algorithms_on_a_nearly_full_disk(name):
+    algorithm = simulate.load_algorithm(name)
+    disk = make_disk(PROFILES["busy"], 2 ** 28)
+    before = measure(disk, HDD)
+    disk.reserved = disk.free
+    trial = run_trial(algorithm, disk, before, HDD)
+    assert (trial.problem, trial.moves) == (None, 0)
+    disk.reserved = disk.free - 50  # less than 1 MiB
+    trial = run_trial(algorithm, disk, before, HDD)
+    assert trial.problem is None
+    assert trial.moves > 0
 
 
 @pytest.mark.parametrize("name", ["compact", "by_folder"])
@@ -346,6 +432,8 @@ def test_puzzles_are_varied():
     drawings = [draw(make_puzzle(number)) for number in range(300)]
     assert any("." not in drawing for drawing in drawings)
     assert any("#" in drawing for drawing in drawings)
+    assert any(0 < make_puzzle(number).available < make_puzzle(number).free
+               for number in range(300))
     assert max(map(len, drawings)) > 100
     assert draw(make_puzzle(50)) == drawings[50]
 
@@ -359,9 +447,9 @@ def test_map_round_trip(tmp_path):
         File("\\sparse", [(0, 10, 1), (16, 11, 2)], "compressed or sparse"),
         File("", [(0, 0, 1)]),
     ]
-    write_map(path, Disk(20, files, 8192))
+    write_map(path, Disk(20, files, 8192, reserved=3))
     disk = read_map(path)
-    assert (disk.clusters, disk.cluster_size) == (20, 8192)
+    assert (disk.clusters, disk.cluster_size, disk.reserved) == (20, 8192, 3)
     assert [
         (file.path, file.extents, file.fixed, file.modified, file.accessed) for file in disk.files
     ] == [(file.path, file.extents, file.fixed, file.modified, file.accessed) for file in files]
@@ -370,6 +458,12 @@ def test_map_round_trip(tmp_path):
 
 
 HEADER = '{"format": "defrag map", "version": 1, "cluster_size": 4096, "clusters": 9}\n'
+
+
+def test_map_without_a_reserve(tmp_path):
+    path = tmp_path / "old.map.gz"
+    path.write_bytes(gzip.compress(HEADER.replace(": 9}", ": 9000}").encode()))
+    assert read_map(path).reserved == 1024
 
 
 @pytest.mark.parametrize(("content", "message"), [

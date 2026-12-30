@@ -13,8 +13,8 @@ uv run simulate.py bench
 - `watch` shows the disk after each move. In the drawing, each character is a cluster:
   letters and digits are files, `.` is free and `#` cannot be moved.
 - `check` runs algorithms on 1000 tiny disks with files in random pieces, some of them
-  completely full, and reports the first one where something goes wrong. Pass its number
-  to `watch` to see what happened.
+  completely full or without space that can be used, and reports the first one where
+  something goes wrong. Pass its number to `watch` to see what happened.
 - `bench` compares algorithms on larger disks. Without `--disk` it uses four made-up ones.
 - `show` prints what a disk looks like, with `--after ALGORITHM` how that leaves it.
 - `new` makes up a disk of another size or fill level and saves it as a map.
@@ -31,7 +31,7 @@ description and a function `run(disk)`:
 def run(disk):
     for file in list(disk.files):
         gap = disk.first_gap(file.clusters)
-        if file.movable and gap and gap[0] < file.start:
+        if file.movable and gap and gap[0] < file.start and file.clusters <= disk.available:
             disk.move(file, gap[0])
 ```
 
@@ -45,6 +45,7 @@ Clusters are numbered from 0. An algorithm can use:
 | | |
 |---|---|
 | `disk.clusters`, `disk.free`, `disk.cluster_size` | clusters in total and free, bytes per cluster |
+| `disk.available` | free clusters without those that Windows keeps; do not move more at once |
 | `disk.files` | all files, in no particular order |
 | `disk.gaps()` | `[(first cluster, count), ...]` in disk order |
 | `disk.first_gap(count, start)` | first free stretch of at least `count` clusters from `start` on |
@@ -61,7 +62,7 @@ Clusters are numbered from 0. An algorithm can use:
 | `file.modified`, `file.accessed` | seconds since 1970 |
 
 The searches return `None` if there is nothing. `disk.move` raises `MoveError` where
-Windows would refuse. `algorithms/_layout.py` puts files in any order you give it, which
+Windows would refuse, and may have moved a part of the file by then (see below). `algorithms/_layout.py` puts files in any order you give it, which
 is enough for algorithms that only differ in the order.
 
 `check` and `bench` report an algorithm as failed if it
@@ -115,14 +116,24 @@ repository. `maps.py` describes the format.
 
 ## What is simulated and what is not
 
-A move is accepted or refused as by `FSCTL_MOVE_FILE`: all target clusters have to be free
-beforehand, and any part of a file can be moved. The Windows tests carry out the moves of
-every algorithm on a real volume too and compare the outcome.
+A move is accepted or refused as by `FSCTL_MOVE_FILE`, and any part of a file can be moved.
+The Windows tests carry out the moves of every algorithm on a real volume too and compare
+the outcome. Two things are easy to miss:
+
+- Windows moves at most 1 MiB at once, one piece after the other, and stops at the first one
+  whose target is not free. The move has failed then, but the pieces before it are in their
+  new place. As each piece also frees clusters for later ones, a file can be moved towards the
+  start of the disk by less than its size, if it is by at least 1 MiB and about a tenth of
+  the size.
+- Windows keeps some of the free space for itself: 4 MiB on a new volume, and 17 MiB on a
+  system drive in use. A map contains how much it was. If nothing else is free, Windows
+  refuses all moves, and with less than 1 MiB more, a piece can only be as large as that.
 
 Where Windows allows more under special conditions, the simulator is stricter:
 
 - Compressed and sparse files cannot be moved. Windows moves them in units of 16 clusters.
 - System files such as `$MFT` cannot be moved. Windows can move some of them in part.
+- Clusters past the end of a file cannot be moved. Windows leaves them out.
 
 Not simulated: other programs that use the disk in the meantime, so a real tool also has
 to expect that a gap is gone by the time it wants to use it. Files that are so small that

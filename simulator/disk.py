@@ -13,9 +13,17 @@ from simulator.runs import Gaps, Runs
 
 TINY_GAP = 16  # clusters; shorter ones are not used for new files at first
 
+# How Windows carries out a move, as measured on Windows Server 2025
+PIECE_BYTES = 2 ** 20  # it moves at most this much at once
+MOST_WAITS = 10  # how often it waits in one move for clusters that this move has freed
+# It keeps this much free on a new volume, unless that is tiny: 10 MB had nothing
+# reserved and 16 MB did. It was more on a system drive in use.
+RESERVED_BYTES = 2 ** 22
+SMALLEST_WITH_RESERVE = 15 * 2 ** 20
+
 
 class MoveError(Exception):
-    """A move that Windows would refuse."""
+    """A move that Windows would refuse, perhaps only after moving a part."""
 
 
 class DiskError(Exception):
@@ -82,10 +90,16 @@ class File:
 class Disk:
     """A volume whose files can only be moved in the way Windows allows."""
 
-    def __init__(self, clusters, files, cluster_size=4096):
+    def __init__(self, clusters, files, cluster_size=4096, reserved=None):
         self.clusters = clusters
         self.cluster_size = cluster_size
-        self.on_move = None  # called as on_move(file, vcn, sources, lcn), to watch or limit
+        if reserved is None:
+            large = clusters * cluster_size >= SMALLEST_WITH_RESERVE
+            reserved = RESERVED_BYTES // cluster_size if large else 0
+        self.reserved = reserved  # clusters that are free, but that Windows keeps
+        # Called as on_move(file, vcn, sources, lcn), to watch or limit moves. The sources
+        # are (first cluster, count) and were moved one after the other.
+        self.on_move = None
         self._files = {}
         extents = []
         for file in files:
@@ -122,9 +136,14 @@ class Disk:
         return Disk(self.clusters, [
             File(file.path, file.extents, file.fixed, file.modified, file.accessed)
             for file in self.files
-        ], self.cluster_size)
+        ], self.cluster_size, self.reserved)
 
     # Looking around
+
+    @property
+    def available(self):
+        """How many clusters can be moved at once without running out of space."""
+        return max(self.free - self.reserved, 0)
 
     @property
     def files(self):
@@ -179,9 +198,9 @@ class Disk:
     def move(self, file, lcn, vcn=0, count=None):
         """Move clusters of a file to free clusters that start at lcn.
 
-        Moves the whole file unless vcn and count name a part of it. This is what
-        FSCTL_MOVE_FILE does, and it is refused in the same cases: all the target
-        clusters have to be free beforehand, so a file cannot overlap itself.
+        Moves the whole file unless vcn and count name a part of it. Like
+        FSCTL_MOVE_FILE, this moves one piece after the other, and stops with a MoveError
+        at the first one that is refused. The pieces before it have been moved then.
         """
         if count is None:
             count = file.clusters - vcn
@@ -192,10 +211,59 @@ class Disk:
         if vcn < 0 or count < 1 or vcn + count > file.clusters:
             raise MoveError(f"{file.path} has {file.clusters} clusters, so {count} from "
                             f"number {vcn} on cannot be moved")
-        if not self.is_free(lcn, count):
+        problem = None
+        if self.is_free(lcn, count) and min(count, self._piece) <= self.available:
+            sources = self._move_at_once(file, lcn, vcn, count)  # the pieces do the same
+        else:
+            sources, problem = self._move_in_pieces(file, lcn, vcn, count)
+        if sources and self.on_move:
+            self.on_move(file, vcn, sources, lcn)
+        if problem:
+            moved = sum(count for _, count in sources)
             raise MoveError(f"cannot move {file.path} to clusters {lcn}-{lcn + count - 1}, "
-                            "because they are not all free")
+                            f"because {problem}"
+                            + (f"; the first {moved} have been moved" if moved else ""))
 
+    @property
+    def _piece(self):
+        return max(PIECE_BYTES // self.cluster_size, 1)
+
+    def _move_in_pieces(self, file, lcn, vcn, count):
+        """Move as much as Windows would. Return (sources, why it stopped or None).
+
+        Each piece frees clusters, which can be the target of a later one. That is how a
+        file can overlap itself. Windows then waits until all clusters that were freed so
+        far can be used, but it does not do that any number of times.
+        """
+        sources = []
+        freed = []  # since the last time it waited
+        waits = moved = 0
+        while moved < count:
+            start = vcn + moved
+            target = lcn + moved
+            old_vcn, _, old_count = file.extents[bisect_left(file.extents, (start + 1,)) - 1]
+            size = min(self._piece, count - moved, old_vcn + old_count - start)
+            if size > self.available:
+                return sources, (f"Windows keeps {self.reserved} clusters free and there are "
+                                 f"only {self.free}")
+            if not self.is_free(target, size):
+                return sources, "they are not all free"
+            if any(first < target + size and target < first + length for first, length in freed):
+                waits += 1
+                if waits > MOST_WAITS:
+                    return sources, "they overlap those of the file by too much"
+                freed.clear()
+            source, = self._move_at_once(file, target, start, size)
+            sources.append(source)
+            if freed and sum(freed[-1]) == source[0]:
+                freed[-1] = freed[-1][0], freed[-1][1] + size
+            else:
+                freed.append(source)
+            moved += size
+        return sources, None
+
+    def _move_at_once(self, file, lcn, vcn, count):
+        """Move clusters to others that are free. Return [(first cluster, count), ...]."""
         extents = file.extents
         end = vcn + count
         first = bisect_left(extents, (vcn + 1,)) - 1
@@ -224,8 +292,7 @@ class Disk:
         self._take(lcn, count)
         for source in sources:
             self._release(*source)
-        if self.on_move:
-            self.on_move(file, vcn, sources, lcn)
+        return sources
 
     def _replace_extents(self, file, position, old, new):
         for extent in old:

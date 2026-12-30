@@ -15,7 +15,7 @@ def run(disk):
         left_over = []
         for file in waiting:
             gap = disk.best_gap(file.clusters)
-            if gap:
+            if gap and file.clusters <= disk.available:
                 disk.move(file, gap[0])
             else:
                 left_over.append(file)

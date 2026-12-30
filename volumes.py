@@ -16,8 +16,13 @@ FILE_SHARE_ALL = 0x1 | 0x2 | 0x4  # read, write, delete
 OPEN_EXISTING = 3
 INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
 
+FSCTL_GET_NTFS_VOLUME_DATA = 0x00090064
 FSCTL_GET_VOLUME_BITMAP = 0x0009006F
 ERROR_MORE_DATA = 234
+
+# NTFS_VOLUME_DATA_BUFFER: LARGE_INTEGER VolumeSerialNumber, NumberSectors, TotalClusters,
+# FreeClusters, TotalReserved, followed by 56 bytes about sectors and the MFT
+NTFS_VOLUME_DATA = struct.Struct("<32xq56x")
 
 # VOLUME_BITMAP_BUFFER header: LARGE_INTEGER StartingLcn, BitmapSize
 BITMAP_HEADER = struct.Struct("<qq")
@@ -82,6 +87,17 @@ def device_control(k32, handle, code, data, out=None):
         out, len(out) if out is not None else 0, ctypes.byref(returned), None,
     )
     return (0 if ok else ctypes.get_last_error()), returned.value
+
+
+def get_reserved_clusters(k32, volume):
+    """Return how many clusters NTFS keeps for itself. They are free in the bitmap."""
+    out = ctypes.create_string_buffer(NTFS_VOLUME_DATA.size)
+    error, _ = device_control(
+        k32, volume, FSCTL_GET_NTFS_VOLUME_DATA, (ctypes.c_char * 0)(), out,
+    )
+    if error:
+        raise ctypes.WinError(error)
+    return NTFS_VOLUME_DATA.unpack(out.raw)[0]
 
 
 def read_bitmap(k32, volume):

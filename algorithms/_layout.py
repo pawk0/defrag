@@ -15,7 +15,7 @@ def arrange(disk, files):
     Files that cannot be moved, or are not in the list, are left where they are and the
     others go around them.
     """
-    if not disk.free:
+    if not disk.available:
         return
     targets = plan(disk, files)
     for file in sorted(targets, key=targets.__getitem__):
@@ -68,7 +68,7 @@ def place(disk, file, targets):
     """Move a file to its target, after moving whatever is there out of the way."""
     target = targets[file]
     # With less free space than that, the file has to be moved bit by bit.
-    step = disk.free
+    step = disk.available
     distance = file.start - target
     if file.fragments == 1 and file.clusters <= distance * MOST_STEPS:
         step = min(step, distance)  # each step frees the clusters for the next one
@@ -97,7 +97,8 @@ def clear(disk, file, target, vcn, count, targets):
         if owner is file and owner_lcn - owner_vcn == target:
             lcn = owner_lcn + owner_count
             continue
-        if owner is not file and disk.is_free(targets[owner], owner.clusters):
+        if (owner is not file and owner.clusters <= disk.available
+                and disk.is_free(targets[owner], owner.clusters)):
             disk.move(owner, targets[owner])  # straight to where it will go anyway
             continue
         first = max(owner_lcn, start)

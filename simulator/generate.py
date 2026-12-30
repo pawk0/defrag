@@ -162,7 +162,8 @@ def make_puzzle(number):
     """Return a tiny disk with files in random pieces, for finding mistakes in algorithms.
 
     The same number gives the same disk. Higher numbers give larger disks, up to 200
-    clusters. Some are completely full or empty, or have pieces that cannot be moved.
+    clusters. Some are completely full or empty, or have pieces that cannot be moved or
+    free clusters that Windows keeps.
     """
     rng = random.Random(number)
     clusters = rng.randint(1, min(8 + number // 2, 200))
@@ -202,4 +203,4 @@ def make_puzzle(number):
         File(path, sorted(own), "marked # in the drawing" if path[-1] == FIXED else None,
              modified=rng.randrange(1000), accessed=rng.randrange(1000))
         for path, own in sorted(extents.items())
-    ])
+    ], reserved=rng.choice([0, 0, rng.randint(0, sum(p[2] for p in pieces if not p[0]))]))

@@ -423,6 +423,7 @@ def save_map(args):
         with volumes.open_volume(k32, args.drive) as volume:
             entries = list(read_layout(k32, volume))
             free, clusters = volumes.scan_volume(k32, volume)
+            reserved = volumes.get_reserved_clusters(k32, volume)
     except OSError as exc:
         if getattr(exc, "winerror", None) == ERROR_INVALID_FUNCTION:
             raise Failure(f"{args.drive} cannot be mapped; it has to be NTFS, and "
@@ -431,6 +432,7 @@ def save_map(args):
 
     files = list_files(entries, args.names)
     disk, unknown = make_consistent(files, free, clusters, cluster_size)
+    disk.reserved = reserved
     write_map(args.file, disk)
     fixed = sum(not file.movable for file in disk.files)
     print(f"{args.file}: {format_size(clusters * cluster_size)}, "
