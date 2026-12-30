@@ -19,12 +19,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {unit: 512, size: 512, type: vhd, probes: "chunks overlap reserved"}
-          - {unit: 1024, size: 512, type: vhd, probes: "chunks overlap reserved"}
-          - {unit: 4096, size: 512, probes: "chunks overlap wof"}
-          - {unit: 4096, size: 512, probes: "reserved"}
-          - {unit: 4096, size: 8192, probes: "reserved"}
-          - {unit: 64K, size: 1024, probes: "chunks overlap reserved"}
+          - {unit: 4096, size: 512, probes: "model"}
+          - {unit: 64K, size: 1024, probes: "model"}
     env:
       PYTHONUTF8: "1"
       PROBE_FILES: "8000"
@@ -50,3 +46,14 @@ jobs:
         if: ${{ !cancelled() }}
         shell: pwsh
         run: 'chkdsk T: | Select-String "problems|errors|corrupt"'
+
+  system-drive:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@v7
+      - name: Try to open what a map says can be moved (read only)
+        run: uv run --locked --group test python tests/probe_windows.py system

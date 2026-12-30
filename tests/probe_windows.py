@@ -771,6 +771,76 @@ def probe_chunks():
     cleanup(base)
 
 
+def predict(disk, file, lcn, vcn, count, held):
+    """What Windows should do with a move: (accepted, clusters moved). Changes the disk."""
+    count = min(count, file.clusters - vcn)
+    piece = 2 ** 20 // disk.cluster_size
+    fresh = set()  # clusters freed by this call that need another attempt to be usable
+    attempts = moved = 0
+    while moved < count:
+        _, _, length = next(e for e in file.extents if e[0] <= vcn + moved < e[0] + e[2])
+        first = next(e[0] for e in file.extents if e[0] <= vcn + moved < e[0] + e[2])
+        n = min(piece, count - moved, first + length - vcn - moved)
+        target = lcn + moved
+        if disk.free - held < n or not disk.is_free(target, n):
+            return False, moved
+        if not fresh.isdisjoint(range(target, target + n)):
+            attempts += 1
+            fresh.clear()
+            if attempts > 10:
+                return False, moved
+        source = next(e[1] for e in file.extents if e[0] == first) + vcn + moved - first
+        disk.move(file, target, vcn + moved, n)
+        fresh.update(range(source, source + n))
+        moved += n
+    return True, moved
+
+
+def probe_model():
+    """Random moves, many of them refused by the simulator, compared with predict()."""
+    rng = random.Random(4)
+    base = folder("model")
+    paths = [write(base / f"{i}.bin", rng.choice([5, 200, 700, 1500, 5000])) for i in range(12)]
+    held = 2 ** 22 // tw.CLUSTER
+    outcomes = collections.Counter()
+    for i in range(350):
+        if i == 250:
+            fill(base, held + 300)  # little more than what Windows keeps for itself
+        disk, _ = take_map()
+        file = disk.file(in_map(rng.choice(paths)))
+        vcn = rng.choice([0, 0, rng.randrange(file.clusters)])
+        count = rng.choice([file.clusters - vcn, rng.randint(1, file.clusters - vcn)])
+        kind = rng.choice(["gap", "down", "down", "anywhere", "beyond"])
+        start, length = rng.choice(disk.gaps())
+        lcn = start + rng.randrange(length)
+        if kind == "down":
+            lcn = max(file.start + vcn - rng.choice([1, 100, 255, 256, 300, 600, 1000]), 0)
+        elif kind == "anywhere":
+            lcn = rng.randrange(disk.clusters)
+        elif kind == "beyond":
+            count += rng.randint(1, 500)
+        before = list(file.extents)
+        try:
+            copy = disk.copy()
+            copy.move(copy.file(file.path), lcn, vcn, count)
+            simulator = "simulator accepts"
+        except MoveError:
+            simulator = "simulator refuses"
+        accepted, moved = predict(disk, file, lcn, vcn, count, held)
+        error = move(real(file), lcn, vcn, count)
+        actual = take_map()[0].file(file.path).extents
+        right = (error is None) == accepted and actual == file.extents
+        windows = "Windows accepts" if not error else (
+            f"Windows refuses ({error[:3].strip()})" + (" after moving a part" if actual != before else ""))
+        outcomes[simulator, windows, "as predicted" if right else "NOT as predicted"] += 1
+        if not right:
+            print(f"  {i} {kind} {short(before)} vcn {vcn} count {count} to {lcn}: predicted "
+                  f"{accepted} {moved} {short(file.extents)}, Windows {error} {short(actual)}")
+    for key, count in sorted(outcomes.items()):
+        print(f"  {count:4} {', '.join(key)}")
+    cleanup(base)
+
+
 def probe_metadata():
     """When do lists of extents take clusters, and does the MFT grow?"""
     base = folder("metadata")
@@ -901,11 +971,19 @@ def system_drive():
     kinds = collections.Counter(
         file.path.rpartition(":")[2] for file in disk.files if ":$" in file.path)
     print("kinds of streams:", dict(kinds.most_common(12)))
+    print(tw.run("fsutil", "fsinfo", "ntfsinfo", "C:").stdout)
+    for file in disk.files:
+        if not file.movable and file.fixed not in ("system file", "compressed or sparse"):
+            print("  fixed:", file.path, file.clusters, file.fixed)
     errors = collections.Counter()
     clusters = collections.Counter()
     examples = {}
     began = time.perf_counter()
-    for file in disk.files:
+    rng = random.Random(0)
+    files = [file for file in disk.files if ":" in file.path or file.path.count(chr(92)) < 3
+             or "System Volume" in file.path or file.clusters > 5000 or rng.random() < 0.03]
+    print(len(files), "files chosen")
+    for file in files:
         if not file.movable or file.path == "(unknown)":
             continue
         path = "\\\\?\\" + real(file)
