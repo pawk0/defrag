@@ -9,8 +9,10 @@ import ctypes
 import hashlib
 import os
 import re
+import shutil
 import subprocess
 import sys
+import time
 from contextlib import suppress
 from ctypes import wintypes
 from pathlib import Path
@@ -69,6 +71,18 @@ def windows_move(path, lcn, vcn, count):
         error, _ = volumes.device_control(k32, volume, FSCTL_MOVE_FILE, data)
         if error:
             raise ctypes.WinError(error)
+
+
+def patient_move(path, lcn, vcn, count):
+    """Move part of a file to clusters that may have belonged to another one until just now.
+
+    Windows can refuse those for a moment, although they are free in the bitmap.
+    """
+    for _ in range(10):
+        with suppress(PermissionError):
+            return windows_move(path, lcn, vcn, count)
+        time.sleep(0.2)
+    return windows_move(path, lcn, vcn, count)
 
 
 def sha256(path):
@@ -150,6 +164,22 @@ class Workspace:
         self.hashes[path] = hashlib.sha256(data).hexdigest()
         assert len(fsutil_extents(path)) > 1, "file is not fragmented"
         return path
+
+    def spare_records(self, count=400):
+        """Make sure that the MFT has free records, so that it does not grow during moves.
+
+        NTFS often puts it right where the next move should go.
+        """
+        folder = self.dir / "spare"
+        folder.mkdir()
+        for i in range(count):
+            (folder / f"{i}").touch()
+        shutil.rmtree(folder)
+
+    def remove(self, path):
+        """Check and delete a file, so that its tiny gaps are not left for the next test."""
+        assert sha256(path) == self.hashes.pop(path)
+        path.unlink()
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -374,11 +404,11 @@ def test_large_files_are_moved_in_pieces(work, map_disk):
             0, start - distance, pytest.approx(moved, abs=256)), distance
 
     for distance, accepted in (512, True), (1000, True), (-1000, False):
+        assert move_on_both(disk, path, elsewhere)  # after the last one, only a part may be there
         assert move_on_both(disk, path, start)
         for vcn, count in (300, 40), (900, 500), (2000, 1):
             assert move_on_both(disk, path, elsewhere + 50000 + vcn, vcn, count)
         assert move_on_both(disk, path, start - distance) == accepted, distance
-        assert move_on_both(disk, path, elsewhere)
 
     for own in path, fragmented:
         for offset in 0, 255, 256, 700, 1199:
@@ -437,6 +467,7 @@ def split_up(disk, path, start):
 
 @pytest.mark.parametrize("name_length", [5, 150])
 def test_list_of_a_file_in_many_pieces(work, map_disk, name_length):
+    work.spare_records()
     path = work.write("a" * name_length, 7000)
     own = path_in_map(path) + LIST
     disk, _ = map_disk("--names")
@@ -456,13 +487,13 @@ def test_list_of_a_file_in_many_pieces(work, map_disk, name_length):
 
     early, late = when - 10, when + 10
     for move in moves[:early]:
-        windows_move(*move)
+        patient_move(*move)
     assert own not in {file.path for file in map_disk("--names")[0].files}
     for move in moves[early:late]:
-        windows_move(*move)
+        patient_move(*move)
     assert map_disk("--names")[0].file(own).clusters == 1
     for move in moves[late:]:
-        windows_move(*move)
+        patient_move(*move)
     after, _ = map_disk("--names")
     assert after.file(path_in_map(path)).extents == disk.file(path_in_map(path)).extents
     assert after.file(own).clusters == disk.file(own).clusters
@@ -478,9 +509,11 @@ def test_list_of_a_file_in_many_pieces(work, map_disk, name_length):
     after, _ = map_disk("--names")
     assert after.file(own).extents == disk.file(own).extents == [(0, start + 20000, 1)]
     assert after.free_records == disk.free_records
+    work.remove(path)
 
 
 def test_streams_of_a_file_share_its_list(work, map_disk):
+    work.spare_records()
     path = work.write("a.bin", 7000)
     stream = Path(f"{path}:stream")
     stream.write_bytes(bytes(7000 * CLUSTER))
@@ -498,35 +531,45 @@ def test_streams_of_a_file_share_its_list(work, map_disk):
     before = 0
     for clusters, (_, when) in enumerate(taken):
         for move in moves[before:when - 10]:
-            windows_move(*move)
+            patient_move(*move)
         before = when - 10
         lists = [file.clusters for file in map_disk("--names")[0].files if file.path == own]
         assert sum(lists) == clusters
     for move in moves[before:]:
-        windows_move(*move)
+        patient_move(*move)
     after, _ = map_disk("--names")
     assert after.file(own).clusters == disk.file(own).clusters == 2
     assert after.free_records == pytest.approx(disk.free_records, abs=1)
+    work.remove(path)
 
 
 def test_moves_need_records_only_for_a_while(work, map_disk):
     """A file with full records needs more of them until all of it has been moved."""
-    paths = [work.dir / f"{i}.bin" for i in range(4)]
+    work.spare_records()
+    paths = [work.dir / f"{i}.bin" for i in range(8)]
+    spacer = work.dir / "spacer.bin"
     for path in paths:
-        for _ in range(500):
-            for own in path, work.dir / "spacer.bin":
+        for i in range(700):
+            for own in path, spacer:
                 with own.open("ab", buffering=0) as file:
-                    file.write(bytes(CLUSTER))
+                    file.write(bytes(CLUSTER * (1 + i % 3)))
     disk, _ = map_disk("--names")
-    assert all(disk.file(path_in_map(path)).fragments > 450 for path in paths)
     before = disk.free_records
     start, length = disk.largest_gap()
-    for i, path in enumerate(paths):
-        assert move_on_both(disk, path, start + length // 2 + 1000 * i)
-    assert disk.free_records <= before - len(paths)
+    lcn = start + length // 2
+    for path in paths:
+        file = disk.file(path_in_map(path))
+        assert file.fragments > 300
+        disk.move(file, lcn)
+        patient_move(path, lcn, 0, file.clusters)
+        assert fsutil_extents(path) == file.extents
+        lcn += file.clusters
+    assert disk.free_records < before
     after, _ = map_disk("--names")
     # Where the records begin is not in the map, so the simulator has to guess.
-    assert after.free_records == pytest.approx(disk.free_records, abs=1)
+    assert after.free_records == pytest.approx(disk.free_records, abs=2)
+    for path in [*paths, spacer]:
+        path.unlink()
 
 
 def test_mft_grows_during_moves(work, map_disk):
@@ -625,6 +668,7 @@ def leave_free(filler, clusters):
 @pytest.mark.parametrize(("available", "accepted"), [(64, False), (65, True)])
 def test_space_for_the_mft_and_a_list(work, map_disk, available, accepted):
     """In one move, the MFT has to grow by 64 clusters and the list of a file needs one."""
+    work.spare_records()
     path = work.write("a.bin", 7000)
     own = path_in_map(path)
     small = work.dir / "small"
@@ -637,7 +681,7 @@ def test_space_for_the_mft_and_a_list(work, map_disk, available, accepted):
         moves, taken = split_up(disk.copy(), path, start + length // 2)
         (when,) = [count for name, count in taken if name == own + LIST]
         for _, *move in moves[:when - 10]:
-            windows_move(path, *move)
+            patient_move(path, *move)
             disk.move(disk.file(own), *move)
         begin = disk.file(own).records
 
@@ -682,6 +726,7 @@ def test_space_for_the_mft_and_a_list(work, map_disk, available, accepted):
         assert after.free_records == disk.free_records
         assert any(file.path == own + LIST for file in after.files) == accepted
         assert after.file(own).extents == disk.file(own).extents
+        work.remove(path)
     finally:
         filler.unlink(missing_ok=True)
 

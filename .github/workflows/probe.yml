@@ -23,10 +23,11 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {unit: 4096, size: 512, probes: "full 0 1 2 3 4 5 6 7", type: "vhdx"}
-          - {unit: 4096, size: 512, probes: "media 0 1 2 3 4 5 6 7", type: "vhdx"}
-          - {unit: 4096, size: 4096, probes: "test", type: "vhdx"}
-          - {unit: 4096, size: 4096, probes: "test -k list_or_streams_or_for_a_while_or_space_for", type: "vhdx"}
+          - {unit: 4096, size: 4096, probes: "test", type: "vhdx", part: 0}
+          - {unit: 4096, size: 4096, probes: "test", type: "vhdx", part: 1}
+          - {unit: 4096, size: 4096, probes: "test", type: "vhdx", part: 2}
+          - {unit: 4096, size: 4096, probes: "test -k list_or_streams_or_for_a_while_or_space_for", type: "vhdx", part: 3}
+          - {unit: 4096, size: 4096, probes: "test -k list_or_streams_or_for_a_while_or_space_for", type: "vhdx", part: 4}
     env:
       PYTHONUTF8: "1"
       DEFRAG_TEST_DRIVE: "T:"

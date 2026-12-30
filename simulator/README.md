@@ -174,8 +174,8 @@ clusters like Windows Server 2025 does:
   file ends up in many pieces if there are small gaps.
 - The space behind the `$MFT`, up to 200 MiB, is kept free until there is hardly any other.
 
-These are the averages for 8 disks of 512 MiB each (7 for `full`), and for the same
-operations on a real volume. The largest gap does not include the space behind the `$MFT`.
+These are the averages for 8 disks of 512 MiB each, and for the same operations on a real
+volume. The largest gap does not include the space behind the `$MFT`.
 
 | | | fragmented | extra pieces | gaps | largest gap (clusters) |
 |---|---|---|---|---|---|
@@ -185,8 +185,8 @@ operations on a real volume. The largest gap does not include the space behind t
 | | Windows | 144 | 1588 | 434 | 1379 |
 | `media` | simulator | 10 | 185 | 48 | 596 |
 | | Windows | 11 | 173 | 47 | 1887 |
-| `full` | simulator | 78 | 923 | 89 | 22 |
-| | Windows | 78 | 1010 | 96 | 950 |
+| `full` | simulator | 84 | 899 | 67 | 13 |
+| | Windows | 80 | 989 | 84 | 239 |
 
 On a single disk, the number of gaps can be off by 40%. On a volume that is almost full,
 Windows leaves larger gaps than the simulator. What programs do is still made up. In
