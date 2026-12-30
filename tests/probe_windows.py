@@ -17,6 +17,7 @@ import sys
 import textwrap
 import time
 import traceback
+from ctypes import wintypes
 from pathlib import Path
 
 sys.path[:0] = [str(Path(__file__).parent), str(Path(__file__).parent.parent)]
@@ -144,16 +145,22 @@ def operations_of(name, disk, seed, most_full):
     return log
 
 
+def set_end(fd, size):
+    """Change the size like most programs do. os.ftruncate writes zeros instead."""
+    handle = msvcrt.get_osfhandle(fd)
+    assert K32.SetFilePointerEx(wintypes.HANDLE(handle), ctypes.c_longlong(size), None, 0)
+    assert K32.SetEndOfFile(wintypes.HANDLE(handle))
+
+
 def write(fd, count, style):
     size = count * tw.CLUSTER
-    if style == "setend":
-        os.ftruncate(fd, os.fstat(fd).st_size + size)
-        return
+    start = os.fstat(fd).st_size
+    if style in ("setend", "prealloc"):
+        set_end(fd, start + size)
+        if style == "setend":
+            return
+    os.lseek(fd, start, os.SEEK_SET)
     step = {"chunks4": 4096, "chunks64": 65536}.get(style, size)
-    if style == "prealloc":
-        start = os.fstat(fd).st_size
-        os.ftruncate(fd, start + size)
-        os.lseek(fd, start, os.SEEK_SET)
     block = bytes(step)
     for at in range(0, size, step):
         os.write(fd, block[:size - at])
@@ -161,69 +168,109 @@ def write(fd, count, style):
         os.fsync(fd)
 
 
-def record(name, style, settle, detailed, seed=0, most_full=0.75):
+def holes_log(seed, files=400, largest=64):
+    """Return operations that make holes and then write files, again and again."""
+    rng = random.Random(seed)
+    log, names, number = [], [], 0
+    for count in files, 60, 60, 60:
+        for _ in range(count):
+            number += 1
+            names.append(f"\\{number}.bin")
+            log.append(("create", names[-1], rng.randint(1, largest)))
+        log.append(("clean", "", 0))
+        rng.shuffle(names)
+        for _ in range(files // 2 if count == files else 60):
+            log.append(("delete", names.pop(), 0))
+        log.append(("cleaned", "", 0))
+    return log
+
+
+def record(name, style, settle, seed=0, observe=True, seconds=6):
     reformat()
     base = Path(f"{DRIVE}\\u")
     base.mkdir()
     disk = take_map()
-    log = operations_of(name, disk.copy(), seed, most_full)
-    title = f"{disk.clusters}-{name}-{style}-{'settle' if settle else 'fast'}-{seed}"
+    if name == "holes":
+        log = holes_log(seed)
+    else:
+        log = operations_of(name, disk.copy(), seed, 0.97)
+    title = f"{disk.clusters}-{name}-{style}-{settle}-{seed}{'' if observe else '-blind'}"
     began = time.perf_counter()
     failed = 0
-    with volumes.open_volume(K32, DRIVE) as volume, gzip.open(
-            OUT / f"{title}.jsonl.gz", "wt", encoding="ascii") as out:
-        def put(entry):
-            out.write(json.dumps(entry, separators=(",", ":")) + "\n")
+    volume_context = volumes.open_volume(K32, DRIVE)
+    volume = volume_context.__enter__()
+    out = gzip.open(OUT / f"{title}.jsonl.gz", "wt", encoding="ascii")
 
-        put({**volume_data(volume), "files": [
-            [file.path, [extent[1:] for extent in file.extents], file.fixed]
-            for file in disk.files]})
-        last = bitmap(volume)
-        for number, (kind, path, count) in enumerate(log):
-            target = Path(f"{base}{path}")
-            opened = closed = []
-            try:
-                if kind == "cleaned" and settle:
+    def put(entry):
+        out.write(json.dumps(entry, separators=(",", ":")) + "\n")
+
+    put({**volume_data(volume), "files": [
+        [file.path, [extent[1:] for extent in file.extents], file.fixed]
+        for file in disk.files]})
+    last = bitmap(volume)
+    for kind, path, count in log:
+        target = Path(f"{base}{path}")
+        opened = closed = []
+        zone = 0
+        try:
+            if kind == "cleaned":
+                if settle in ("flush", "remount"):
                     flush()
-                elif kind in ("clean", "cleaned"):
-                    pass
-                elif path.endswith("\\"):
-                    if kind == "create":
-                        target.mkdir(parents=True, exist_ok=True)
-                elif kind == "delete":
-                    target.unlink()
-                else:
-                    flags = os.O_RDWR | os.O_BINARY | os.O_APPEND
-                    if kind == "create":
-                        flags |= os.O_CREAT | os.O_EXCL
-                    if style in ("prealloc", "setend"):
-                        flags &= ~os.O_APPEND
-                    fd = os.open(target, flags)
-                    try:
-                        write(fd, count, style)
-                        if detailed:
-                            opened = extents_of(fd)
-                    finally:
-                        os.close(fd)
-                    fd = os.open(target, os.O_RDONLY | os.O_BINARY)
-                    closed = extents_of(fd)
+                if settle == "sleep":
+                    time.sleep(seconds)
+                if settle == "remount":
+                    volume_context.__exit__(None, None, None)
+                    result = tw.run("fsutil", "volume", "dismount", DRIVE)
+                    assert not result.returncode, result.stdout + result.stderr
+                    check_label()
+                    volume_context = volumes.open_volume(K32, DRIVE)
+                    volume = volume_context.__enter__()
+                zone = volume_data(volume)["zone"]
+            elif kind == "clean":
+                pass
+            elif path.endswith("\\"):
+                if kind == "create":
+                    target.mkdir(parents=True, exist_ok=True)
+            elif kind == "delete":
+                target.unlink()
+            elif style == "copy" and kind == "create":
+                template = Path("template.bin")
+                with template.open("wb") as file:
+                    file.truncate(count * tw.CLUSTER)
+                assert K32.CopyFileW(str(template), str(target), True)
+            else:
+                flags = os.O_RDWR | os.O_BINARY
+                if kind == "create":
+                    flags |= os.O_CREAT | os.O_EXCL
+                fd = os.open(target, flags)
+                try:
+                    write(fd, count, style)
+                    if observe:
+                        opened = extents_of(fd)
+                finally:
                     os.close(fd)
-            except OSError as exc:
-                failed += 1
-                if failed < 5:
-                    print("   ", kind, path, count, exc)
-            taken = freed = []
-            if detailed or kind == "cleaned" or number % 5000 == 0:
-                now = bitmap(volume)
-                taken, freed = changes(last, now)
-                last = now
-            put([kind, path, count, opened if opened != closed else 0, closed, taken, freed,
-                 round(time.perf_counter() - began, 3)])
-        seconds = time.perf_counter() - began
-        after = take_map()
-        put({**volume_data(volume), "files": [
-            [file.path, [extent[1:] for extent in file.extents], file.fixed]
-            for file in after.files]})
+            if observe and kind in ("create", "extend") and not path.endswith("\\"):
+                fd = os.open(target, os.O_RDONLY | os.O_BINARY)
+                closed = extents_of(fd)
+                os.close(fd)
+        except OSError as exc:
+            failed += 1
+            if failed < 5:
+                print("   ", kind, path, count, exc)
+        taken = freed = []
+        if observe:
+            now = bitmap(volume)
+            taken, freed = changes(last, now)
+            last = now
+        put([kind, path, count, opened if opened != closed else 0, closed, taken, freed,
+             round(time.perf_counter() - began, 3), zone])
+    seconds = time.perf_counter() - began
+    after = take_map()
+    put({**volume_data(volume), "files": [
+        [file.path, [extent[1:] for extent in file.extents], file.fixed]
+        for file in after.files]})
+    out.close()
+    volume_context.__exit__(None, None, None)
     pieces = [file.fragments for file in after.files
               if file.movable and not file.path.endswith("\\") and file.path.startswith("\\u\\")]
     print(f"{title}: {len(log)} operations in {seconds:.0f} s, {failed} failed; {len(pieces)} "
@@ -233,19 +280,20 @@ def record(name, style, settle, detailed, seed=0, most_full=0.75):
 
 
 CASES = {
-    "styles1": [("system", "once", True, True), ("busy", "once", True, True),
-                ("system", "once", False, True), ("busy", "once", False, True)],
-    "styles2": [("system", "fsync", True, True), ("busy", "fsync", True, True),
-                ("busy", "chunks64", True, True), ("busy", "chunks4", True, True)],
-    "styles3": [("busy", "prealloc", True, True), ("busy", "setend", True, True),
-                ("system", "setend", True, True), ("media", "setend", True, True)],
-    "styles4": [("full", "once", True, True), ("system", "once", True, False),
-                ("full", "setend", True, True), ("media", "once", True, True)],
-    "medium": [("busy", "setend", True, False), ("full", "setend", True, False),
-               ("system", "setend", True, False), ("busy", "once", True, False)],
-    "large1": [("busy", "setend", True, False), ("media", "setend", True, False)],
-    "large2": [("system", "setend", True, False)],
-    "large3": [("full", "setend", True, False)],
+    "holes1": [("holes", "once", settle) for settle in ("none", "flush", "sleep", "remount")],
+    "holes2": [("holes", "chunks4", settle) for settle in ("none", "flush", "sleep", "remount")],
+    "holes3": [("holes", "setend", settle) for settle in ("none", "flush", "sleep", "remount")]
+              + [("holes", "copy", "remount"), ("holes", "prealloc", "remount")],
+    "usage1": [("system", "once", "remount"), ("busy", "once", "remount"),
+               ("system", "chunks4", "remount"), ("busy", "chunks4", "remount")],
+    "usage2": [("system", "setend", "remount"), ("busy", "setend", "remount"),
+               ("system", "copy", "remount"), ("busy", "chunks64", "remount")],
+    "usage3": [("system", "chunks4", "remount", 0, False), ("busy", "chunks4", "remount", 0, False),
+               ("system", "once", "remount", 0, False), ("busy", "once", "remount", 0, False),
+               ("full", "chunks4", "remount"), ("media", "chunks4", "remount")],
+    "usage4": [("system", "once", "sleep"), ("busy", "chunks4", "sleep")],
+    "large": [("holes", "once", "remount"), ("holes", "chunks4", "remount"),
+              ("holes", "chunks4", "sleep")],
 }
 
 
@@ -255,7 +303,7 @@ def main():
     failed = False
     for case in CASES[sys.argv[1]]:
         try:
-            record(*case, most_full=0.97)
+            record(*case)
         except Exception:  # noqa: BLE001
             traceback.print_exc(file=sys.stdout)
             failed = True
