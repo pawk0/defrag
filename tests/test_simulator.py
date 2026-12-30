@@ -743,9 +743,32 @@ def test_algorithms_make_no_mistakes(name):
     ("by_folder", "CC.AB.B", "ABBCC.."),
     ("by_folder", "BBBBBAAAA.", "AAAABBBBB."),  # with one free cluster
     ("by_folder", "BB#A", "BB#A"),  # already full
+    # B does not use what A has freed.
+    ("ud_defrag", "A.A...B..B", "...AA..BB."),
+    ("ud_defrag", "ABA.B..", "..BB.AA"),  # except in the next pass
+    ("ud_defrag", "BABACAC.....", "CC.....AAABB"),  # A first, as it is in 3 pieces
+    ("ud_optimize", "B..A.C...", "ABC......"),
+    ("ud_optimize", "BA#.C.A", "AA#BC.."),
 ])
 def test_what_algorithms_do(name, before, after):
     disk = parse_drawing(before)
+    simulate.load_algorithm(name).run(disk)
+    assert draw(disk) == after
+
+
+@pytest.mark.parametrize(("name", "before", "after"), [
+    # A does not fit anywhere as a whole, so its small piece is joined with a part of the other,
+    ("ud_defrag", "AABAAAAAAC......", "..B..AAAACAAAA.."),
+    # or with all of it if the rest would be small,
+    ("ud_defrag", "AAABAAAACAAAA.......", "...B....CAAAAAAAAAAA"),
+    # and also if the large one comes first.
+    ("ud_defrag", "AAAAAABAAC......", "AAAA..B..CAAAA.."),
+    ("ud_defrag", "AAAABAAAAC......", "AAAABAAAAC......"),  # no small pieces
+    ("ud_optimize", "C.AAAAB..", "BCAAAA..."),  # A is too large to be sorted
+])
+def test_ultradefrag_with_large_files(name, before, after):
+    disk = parse_drawing(before)
+    disk.cluster_size = 5 * 2 ** 20  # so files and pieces of 4 clusters are large
     simulate.load_algorithm(name).run(disk)
     assert draw(disk) == after
 
