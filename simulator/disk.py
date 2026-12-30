@@ -115,6 +115,8 @@ class Disk:
         self.record_size = record_size  # bytes, of the records in the MFT
         self._free_records = free_records  # how many can be used before the MFT has to grow
         self._taken = []  # arguments for on_take, until on_move has been called
+        self._capacity = records.capacity(record_size)
+        self._most_others = records.usual_others(255)[0]  # with the longest possible name
         self._files = {}
         self._named_streams = {}  # {path of a file: [its streams that have a name]}
         extents = []
@@ -173,9 +175,10 @@ class Disk:
         if self._free_records is None:
             # Files that have no clusters are not known here, so this can be too many.
             for file in self.files:
-                self._settle_records(file)
+                if not self._is_small(file):
+                    self._settle_records(file)
             used = len({records.owner_path(path) for path in self._files})
-            used += sum(len(file.records) for file in self.files)
+            used += sum(len(file.records or []) for file in self.files)
             size = self._files[MFT].clusters * self.cluster_size // self.record_size
             self._free_records = max(size - records.RESERVED_RECORDS - used, 0)
         return self._free_records
@@ -249,10 +252,11 @@ class Disk:
         if vcn < 0 or count < 1 or vcn + count > file.clusters:
             raise MoveError(f"{file.path} has {file.clusters} clusters, so {count} from "
                             f"number {vcn} on cannot be moved")
-        self._settle_records(file)
+        if not (small := self._is_small(file)):
+            self._settle_records(file)
         problem = None
         if (self.is_free(lcn, count) and min(count, self._piece) <= self.available
-                and self._stays_in_first_record(file)):
+                and (small or self._stays_in_first_record(file))):
             # The pieces do the same.
             sources = self._move_at_once(file, lcn, vcn, count)
         else:
@@ -391,6 +395,20 @@ class Disk:
         both = self._files.get(owner), self._files.get(f"{owner}\\")
         return [own for own in both if own] + self._named_streams.get(owner, [])
 
+    def _is_small(self, file):
+        """Will a move certainly leave all extents of a file in its first record?
+
+        This is only here because it is quick, and true for almost all files.
+        """
+        path = file.path
+        if file.records or ":" in path or path.removesuffix("\\") in self._named_streams:
+            return False
+        others = self._most_others if file.others is None else file.others[0]
+        # It could have a list from earlier on, and a move adds up to two extents.
+        most = (len(file.extents) + 2) * records.LONGEST_RUN + 1
+        return (others + records.extents_attribute_size(most, len(records.INDEX))
+                + records.extents_attribute_size(1) <= self._capacity)
+
     def _look_up_records(self, file):
         """Return the records.Records of a file, as if new extents were still in the first one."""
         owner = records.owner_path(file.path)
@@ -426,6 +444,8 @@ class Disk:
         source is (first cluster, count) of what this has freed. Returns what there is no
         space for, or None. The records are as before then, but the MFT may have grown.
         """
+        if self._is_small(file):
+            return None
         now = self._look_up_records(file)
         before = now.further
         now.split_full(file.path, changed)

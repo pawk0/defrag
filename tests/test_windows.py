@@ -8,6 +8,7 @@ locations are checked with fsutil rather than with diskmap.py itself.
 import ctypes
 import hashlib
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -25,7 +26,7 @@ from simulator.disk import MoveError, merge_extents
 from simulator.generate import PROFILES, use
 from simulator.maps import read_map
 from simulator.ntfs import Ntfs
-from simulator.records import LIST, MFT
+from simulator.records import LIST, MFT, extents_in_record, extents_size
 
 if sys.platform == "win32":
     import msvcrt
@@ -543,33 +544,55 @@ def test_streams_of_a_file_share_its_list(work, map_disk):
     work.remove(path)
 
 
+def find_move_that_needs_a_record(disk, file, lcn):
+    """Return (vcn, count) of several pieces that need another record once they are together.
+
+    None if there is nothing like that at the moment.
+    """
+    begin = file.records or []
+    for i in range(len(begin)):
+        extents = extents_in_record(file.extents, begin, i)
+        if extents_size(extents) < 885:  # of 888
+            continue
+        for first, last in zip(extents[10:-41], extents[50:], strict=False):
+            copy = disk.copy()
+            own = copy.file(file.path)
+            copy.move(own, lcn, first[0], last[0] - first[0])
+            if len(own.records) > len(begin):
+                return first[0], last[0] - first[0]
+    return None
+
+
 def test_moves_need_records_only_for_a_while(work, map_disk):
-    """A file with full records needs more of them until all of it has been moved."""
+    """While the pieces of a file are brought together, there can be more of them at first."""
     work.spare_records()
-    paths = [work.dir / f"{i}.bin" for i in range(8)]
-    spacer = work.dir / "spacer.bin"
-    for path in paths:
-        for i in range(700):
-            for own in path, spacer:
-                with own.open("ab", buffering=0) as file:
-                    file.write(bytes(CLUSTER * (1 + i % 3)))
+    path = work.write("a.bin", 5000)
     disk, _ = map_disk("--names")
-    before = disk.free_records
+    file = disk.file(path_in_map(path))
     start, length = disk.largest_gap()
-    lcn = start + length // 2
-    for path in paths:
-        file = disk.file(path_in_map(path))
-        assert file.fragments > 300
-        disk.move(file, lcn)
-        patient_move(path, lcn, 0, file.clusters)
-        assert fsutil_extents(path) == file.extents
-        lcn += file.clusters
-    assert disk.free_records < before
-    after, _ = map_disk("--names")
-    # Where the records begin is not in the map, so the simulator has to guess.
-    assert after.free_records == pytest.approx(disk.free_records, abs=2)
-    for path in [*paths, spacer]:
-        path.unlink()
+    assert length > 200_000
+    disk.move(file, start)  # Pieces that are close to each other need fewer bytes,
+    patient_move(path, start, 0, 5000)
+    rng = random.Random(0)
+    found = 0
+    for vcn in range(0, 5000, 2):
+        # and with different distances, the records are not always full to the same byte.
+        lcn = start + rng.choice([5000, 60_000]) + vcn
+        disk.move(file, lcn, vcn, 1)
+        patient_move(path, lcn, vcn, 1)
+        lcn = start + 120_000 + 5000 * found
+        if several := find_move_that_needs_a_record(disk, file, lcn):
+            before = disk.free_records
+            disk.move(file, lcn, *several)
+            patient_move(path, lcn, *several)
+            after, _ = map_disk("--names")
+            assert after.free_records == disk.free_records == before - 1
+            found += 1
+            if found == 3:
+                break
+    assert found == 3
+    assert merge_extents(fsutil_extents(path)) == file.extents
+    work.remove(path)
 
 
 def test_mft_grows_during_moves(work, map_disk):
