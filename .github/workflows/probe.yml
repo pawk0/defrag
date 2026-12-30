@@ -16,20 +16,18 @@ concurrency:
 
 jobs:
   volume:
-    name: ${{ matrix.probes }} (${{ matrix.unit }} ${{ matrix.more }})
+    name: ${{ matrix.probes }} (${{ matrix.unit }})
     runs-on: windows-latest
     timeout-minutes: 12
     strategy:
       fail-fast: false
       matrix:
         include:
-          - {unit: 4096, size: 512, probes: "space"}
-          - {unit: 4096, size: 512, probes: "space", more: "/A:512"}
-          - {unit: 4096, size: 4096, probes: "pieces"}
-          - {unit: 4096, size: 1024, probes: "base"}
-          - {unit: 4096, size: 512, probes: "zone"}
-          - {unit: 4096, size: 512, probes: "gaps"}
-          - {unit: 4096, size: 512, probes: "map"}
+          - {unit: 512, size: 512, probes: "space", type: "vhd"}
+          - {unit: 4096, size: 4096, probes: "pieces", type: "vhdx"}
+          - {unit: 4096, size: 1024, probes: "room", type: "vhdx"}
+          - {unit: 4096, size: 2048, probes: "zone", type: "vhdx"}
+          - {unit: 4096, size: 512, probes: "map", type: "vhdx"}
     env:
       PYTHONUTF8: "1"
       DEFRAG_TEST_DRIVE: "T:"
@@ -40,7 +38,7 @@ jobs:
         shell: pwsh
         run: |
           @"
-          create vdisk file="$env:RUNNER_TEMP\test.vhdx" maximum=${{ matrix.size }} type=expandable
+          create vdisk file="$env:RUNNER_TEMP\test.${{ matrix.type }}" maximum=${{ matrix.size }} type=expandable
           attach vdisk
           create partition primary
           format fs=ntfs quick label=DEFRAGTEST unit=${{ matrix.unit }}
@@ -48,10 +46,6 @@ jobs:
           "@ | Set-Content -Encoding ascii "$env:RUNNER_TEMP\disk.txt"
           diskpart /s "$env:RUNNER_TEMP\disk.txt"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-      - name: Format it again with other options
-        if: ${{ matrix.more }}
-        shell: cmd
-        run: "format T: /FS:NTFS /Q /V:DEFRAGTEST /Y /X ${{ matrix.more }}"
       - name: Probe
         run: uv run --locked --group test python tests/probe_windows.py ${{ matrix.probes }}
       - name: Check the virtual disk for errors
