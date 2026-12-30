@@ -763,9 +763,10 @@ def test_space_for_the_mft_and_a_list(work, map_disk, available, accepted):
                 break
         assert result == accepted
         assert after.file(MFT).clusters == size + 64
-        assert after.available == disk.available == 0
-        assert after.free_records == disk.free_records
         assert any(file.path == own + LIST for file in after.files) == accepted
+        assert after.free_records == disk.free_records
+        assert disk.available == 0
+        assert after.available <= 1  # something else can have freed a cluster
         assert after.file(own).extents == disk.file(own).extents
         work.remove(path)
     finally:

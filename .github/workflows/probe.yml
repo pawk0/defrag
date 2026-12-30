@@ -23,14 +23,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {unit: 4096, size: 4096, probes: "test", type: "vhdx", code: ".", part: 0}
-          - {unit: 4096, size: 4096, probes: "test", type: "vhdx", code: ".", part: 1}
-          - {unit: 4096, size: 4096, probes: "test", type: "vhdx", code: ".", part: 2}
-          - {unit: 4096, size: 4096, probes: "test", type: "vhdx", code: ".", part: 3}
-          - {unit: 4096, size: 4096, probes: "test", type: "vhdx", code: "main-copy", part: 0}
-          - {unit: 4096, size: 4096, probes: "test", type: "vhdx", code: "main-copy", part: 1}
-          - {unit: 4096, size: 4096, probes: "test", type: "vhdx", code: "main-copy", part: 2}
-          - {unit: 4096, size: 4096, probes: "test", type: "vhdx", code: "main-copy", part: 3}
+          - {unit: 4096, size: 4096, probes: "test -k space_for", type: "vhdx", code: ".", part: 0}
+          - {unit: 4096, size: 4096, probes: "test -k space_for", type: "vhdx", code: ".", part: 1}
+          - {unit: 4096, size: 4096, probes: "test -k space_for", type: "vhdx", code: ".", part: 2}
+          - {unit: 4096, size: 4096, probes: "test -k space_for", type: "vhdx", code: ".", part: 3}
+          - {unit: 4096, size: 4096, probes: "test -k space_for", type: "vhdx", code: ".", part: 4}
+          - {unit: 4096, size: 4096, probes: "test", type: "vhdx", code: ".", part: 5}
+          - {unit: 4096, size: 4096, probes: "test", type: "vhdx", code: ".", part: 6}
+          - {unit: 4096, size: 4096, probes: "test", type: "vhdx", code: ".", part: 7}
     env:
       PYTHONUTF8: "1"
       DEFRAG_TEST_DRIVE: "T:"

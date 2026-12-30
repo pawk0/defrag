@@ -90,7 +90,7 @@ def main():
             print("RESULT", results[-1], flush=True)
             if "failed" in results[-1]:
                 print(output[-6000:], flush=True)
-        print(Path("gaps.txt").read_text())
+        print(Path("gaps.txt").read_text() if Path("gaps.txt").exists() else "")
         return
     rows = []
     for seed in seeds:
