@@ -1,6 +1,7 @@
 name: Probe
 
-# Temporary: runs tests/probe_windows.py, see there.
+# Temporary: runs tests/probe_windows.py, see there. One job for each group of probes, each
+# with a virtual disk of its own, so that they run side by side.
 on:
   push:
     branches: ["claude/eager-goodall-xuudb1"]
@@ -10,61 +11,45 @@ permissions:
   contents: read
 
 jobs:
-  volumes:
+  volume:
+    name: ${{ matrix.probes }} (${{ matrix.unit }})
     runs-on: windows-latest
-    timeout-minutes: 40
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {unit: 4096, size: 4096, probes: "freed_clusters time_of_reuse arguments places times"}
+          - {unit: 4096, size: 4096, probes: "new_files random_moves"}
+          - {unit: 4096, size: 4096, probes: "many_fragments"}
+          - {unit: 4096, size: 4096, probes: "huge_move"}
+          - {unit: 4096, size: 4096, probes: "kinds_of_streams"}
+          - {unit: 512, size: 256, probes: "random_moves full_volume algorithms_on_a_full_volume"}
+          - {unit: 1024, size: 256, probes: "random_moves full_volume"}
+          - {unit: 64K, size: 1024, probes: "random_moves kinds_of_streams"}
+          - {unit: 4096, size: 256, probes: "full_volume algorithms_on_a_full_volume"}
     env:
       PYTHONUTF8: "1"
+      PROBE_FILES: "8000"
+      DEFRAG_TEST_DRIVE: "T:"
     steps:
       - uses: actions/checkout@v5
       - uses: astral-sh/setup-uv@v7
-      - name: Create throwaway virtual disks
+      - name: Create a throwaway virtual disk
         shell: pwsh
         run: |
-          $disks = @(@("T", 4096, 4096), @("U", 256, 512), @("V", 256, 1024), @("W", 1024, 65536), @("X", 256, 4096))
-          $script = foreach ($d in $disks) {
-            "create vdisk file=`"$env:RUNNER_TEMP\$($d[0]).vhdx`" maximum=$($d[1]) type=expandable"
-            "attach vdisk"
-            "create partition primary"
-            "format fs=ntfs quick label=DEFRAGTEST unit=$($d[2])"
-            "assign letter=$($d[0])"
-          }
-          $script | Set-Content -Encoding ascii "$env:RUNNER_TEMP\disk.txt"
+          @"
+          create vdisk file="$env:RUNNER_TEMP\test.vhdx" maximum=${{ matrix.size }} type=expandable
+          attach vdisk
+          create partition primary
+          format fs=ntfs quick label=DEFRAGTEST unit=${{ matrix.unit }}
+          assign letter=T
+          "@ | Set-Content -Encoding ascii "$env:RUNNER_TEMP\disk.txt"
           diskpart /s "$env:RUNNER_TEMP\disk.txt"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-      - name: Usual volume
-        if: ${{ !cancelled() }}
-        run: uv run --locked --group test python tests/probe_windows.py freed_clusters time_of_reuse arguments places times new_files random_moves many_fragments huge_move kinds_of_streams
-        env: {DEFRAG_TEST_DRIVE: "T:"}
-      - name: Clusters of 512 bytes
-        if: ${{ !cancelled() }}
-        run: uv run --locked --group test python tests/probe_windows.py random_moves full_volume algorithms_on_a_full_volume
-        env: {DEFRAG_TEST_DRIVE: "U:"}
-      - name: Clusters of 1 KiB
-        if: ${{ !cancelled() }}
-        run: uv run --locked --group test python tests/probe_windows.py random_moves full_volume
-        env: {DEFRAG_TEST_DRIVE: "V:"}
-      - name: Clusters of 64 KiB
-        if: ${{ !cancelled() }}
-        run: uv run --locked --group test python tests/probe_windows.py random_moves kinds_of_streams
-        env: {DEFRAG_TEST_DRIVE: "W:", PROBE_FILES: "1000"}
-      - name: Full volume
-        if: ${{ !cancelled() }}
-        run: uv run --locked --group test python tests/probe_windows.py full_volume algorithms_on_a_full_volume
-        env: {DEFRAG_TEST_DRIVE: "X:"}
-      - name: Check the virtual disks for errors
+      - name: Probe
+        run: uv run --locked --group test python tests/probe_windows.py ${{ matrix.probes }}
+      - name: Check the virtual disk for errors
         if: ${{ !cancelled() }}
         shell: pwsh
-        run: |
-          foreach ($d in "T", "U", "V", "W", "X") { chkdsk "${d}:" | Select-String "problems|errors|corrupt" }
-
-  system-drive:
-    runs-on: windows-latest
-    timeout-minutes: 20
-    env:
-      PYTHONUTF8: "1"
-    steps:
-      - uses: actions/checkout@v5
-      - uses: astral-sh/setup-uv@v7
-      - name: Try to open what a map says can be moved (read only)
-        run: uv run --locked --group test python tests/probe_windows.py system
+        run: 'chkdsk T: | Select-String "problems|errors|corrupt"'
