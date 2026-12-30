@@ -3,13 +3,15 @@
 A map is gzipped text. The first line describes the volume and each further line one
 file, folder index or other NTFS stream that has clusters, all as JSON:
 
-    {"format": "defrag map", "version": 1, "cluster_size": 4096, "clusters": 1000}
+    {"format": "defrag map", "version": 1, "cluster_size": 4096, "clusters": 1000,
+     "reserved": 100}
     {"path": "\\\\a.txt", "extents": [[500, 8], [120, 3]], "modified": 1700000000}
     {"path": "\\\\$Boot", "extents": [[0, 2]], "fixed": "system file"}
 
 Extents are [first cluster, cluster count] in file order. The first cluster is -1 for a
 hole in a compressed or sparse file. "fixed" says why something cannot be moved. The
-clusters that nothing in the map claims are free.
+clusters that nothing in the map claims are free. Windows keeps as many of them as
+"reserved" says to itself. In older maps that is missing, and Disk assumes the usual.
 """
 
 import gzip
@@ -29,7 +31,8 @@ class MapError(Exception):
 def write_map(path, disk):
     """Write a map. Refuses to overwrite an existing file."""
     with gzip.open(path, "xt", encoding="utf-8", newline="\n") as out:
-        header = {**HEADER, "cluster_size": disk.cluster_size, "clusters": disk.clusters}
+        header = {**HEADER, "cluster_size": disk.cluster_size, "clusters": disk.clusters,
+                  "reserved": disk.reserved}
         out.write(json.dumps(header) + "\n")
         for file in disk.files:
             extents = []
@@ -70,7 +73,7 @@ def read_map(path):
                 raise MapError(f"{path} is a disk map of version {header['version']}, but "
                                f"only version {HEADER['version']} is supported")
             return Disk(header["clusters"], [read_file(json.loads(line)) for line in lines],
-                        header["cluster_size"])
+                        header["cluster_size"], header.get("reserved"))
     except (gzip.BadGzipFile, zlib.error, EOFError, ValueError, KeyError, TypeError) as exc:
         raise MapError(f"{path} is not a disk map, or it is damaged: {exc!r}") from exc
     except DiskError as exc:

@@ -18,7 +18,7 @@ import pytest
 
 import simulate
 import volumes
-from simulator.disk import MoveError
+from simulator.disk import MoveError, merge_extents
 from simulator.maps import read_map
 
 DRIVE = os.environ.get("DEFRAG_TEST_DRIVE", "")
@@ -210,6 +210,9 @@ def test_map(work, map_disk):
     disk, output = map_disk("--names")
     assert "contains file names" in output
     assert disk.cluster_size == CLUSTER
+    info = run("fsutil", "fsinfo", "ntfsinfo", DRIVE).stdout
+    reserved = re.search(r"Total Reserved Clusters\s*:\s*([\d,]+)", info)
+    assert reserved and disk.reserved == int(reserved[1].replace(",", "")) > 0
     assert disk.gaps() == list_gaps()
     paths = [path for path in work.dir.iterdir() if path.is_file() and path.name != "small.txt"]
     assert len(paths) == 7
@@ -296,3 +299,86 @@ def test_windows_refuses_the_same_moves_as_the_simulator(work, map_disk):
         with pytest.raises(OSError, match="WinError"):
             windows_move(path, lcn, vcn, count)
     assert_at(path, start, 20)
+
+
+def move_on_both(disk, path, lcn, vcn=0, count=None):
+    """Make a move in the simulator and on Windows, and compare what becomes of the file.
+
+    Returns whether it was accepted. Even if not, a part of the file may have been moved.
+    """
+    file = disk.file(path_in_map(path))
+    count = file.clusters - vcn if count is None else count
+    simulated = windows = None
+    try:
+        disk.move(file, lcn, vcn, count)
+    except MoveError as exc:
+        simulated = exc
+    try:
+        windows_move(path, lcn, vcn, count)
+    except OSError as exc:
+        windows = exc
+    assert bool(simulated) == bool(windows), (simulated, windows)
+    assert file.extents == merge_extents(fsutil_extents(path)), (simulated, windows)
+    return not windows
+
+
+def test_large_files_are_moved_in_pieces(work, map_disk):
+    path = work.write("a.bin", 3000)
+    fragmented = work.make_fragmented("fragmented.bin", pieces=4, clusters=300)
+    blocker = work.write("blocker.bin", 1)
+    disk, _ = map_disk("--names")
+    gap, length = disk.largest_gap()
+    start, elsewhere = gap + 1000, gap + 10000
+    assert length > 100000
+    for distance, accepted in [
+        (100, False),
+        (255, False),
+        (256, False),  # after most of it has been moved, as is the next one
+        (300, False),
+        (512, True),
+        (1000, True),
+        (-300, False),
+        (-2999, False),
+    ]:
+        assert move_on_both(disk, path, elsewhere)
+        assert move_on_both(disk, path, start)
+        assert move_on_both(disk, path, start - distance) == accepted, distance
+
+    for own in path, fragmented:
+        for offset in 0, 255, 256, 700, 1199:
+            elsewhere += 5000
+            assert move_on_both(disk, own, elsewhere)
+            assert move_on_both(disk, blocker, start + offset)
+            assert not move_on_both(disk, own, start), offset
+        elsewhere += 5000
+        assert move_on_both(disk, own, elsewhere)
+    # Past the end of the volume
+    assert not move_on_both(disk, path, disk.clusters - 1000)
+
+
+def test_space_that_windows_keeps(work, map_disk):
+    path = work.write("a.bin", 300)
+    fragmented = work.make_fragmented("fragmented.bin", pieces=5, clusters=7)
+    more = work.write("more.bin", 240)
+    filler = work.dir / "filler.bin"
+    disk, _ = map_disk("--names")
+    try:
+        size = (disk.available - 20) * CLUSTER
+        assert run("fsutil", "file", "createnew", str(filler), str(size)).returncode == 0
+        disk, _ = map_disk("--names")
+        assert disk.available == 20
+        gap, length = disk.largest_gap()
+        assert length > 300
+        assert not move_on_both(disk, path, gap)
+        assert not move_on_both(disk, path, gap, 0, 21)
+        assert move_on_both(disk, path, gap, 0, 20)
+        assert move_on_both(disk, fragmented, gap + 50)  # 35 clusters, but only 7 at once
+
+        more.unlink()
+        disk, _ = map_disk("--names")
+        assert disk.available == 260
+        gap, length = disk.largest_gap()
+        assert length > 300
+        assert move_on_both(disk, path, gap)  # 1 MiB is enough for a move of any size
+    finally:
+        filler.unlink(missing_ok=True)
