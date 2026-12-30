@@ -1,5 +1,6 @@
 """Tests the simulator, the algorithms and the parts of diskmap.py that need no Windows."""
 
+import argparse
 import csv
 import gzip
 import io
@@ -11,6 +12,7 @@ import pytest
 
 import diskmap
 import simulate
+from simulator import sizes
 from simulator.disk import Disk, DiskError, File, MoveError
 from simulator.drawing import draw, overview, parse_drawing
 from simulator.drives import DRIVES, Clock, Drive, reading_time
@@ -473,7 +475,60 @@ def test_new_show_and_bench(run, tmp_path):
     assert "no disk map missing" in run("bench", "--disk", "missing")[2]
 
 
+# Sizes and other arguments
+
+@pytest.mark.parametrize(("size", "expected"), [
+    (0, "0 B"),
+    (1023, "1023 B"),
+    (1024, "1.00 KiB"),
+    (1536, "1.50 KiB"),
+    (1024**2, "1.00 MiB"),
+    (1024**5, "1.00 PiB"),
+    (1024**6, "1024.00 PiB"),  # there is no larger unit
+])
+def test_format_size(size, expected):
+    assert sizes.format_size(size) == expected
+
+
+@pytest.mark.parametrize(("text", "expected"), [
+    ("0", 0),
+    ("512", 512),
+    ("512B", 512),
+    ("64K", 64 * 1024),
+    ("64kb", 64 * 1024),
+    ("1.5 MiB", 3 * 512 * 1024),
+    ("1G", 1024**3),
+    ("2T", 2 * 1024**4),
+])
+def test_parse_size(text, expected):
+    assert sizes.parse_size(text) == expected
+
+
+@pytest.mark.parametrize("text", ["", "K", "-1", "1X", "1KK", "1.", "\u0661"])
+def test_invalid_size(text):
+    with pytest.raises(argparse.ArgumentTypeError, match="not a size"):
+        sizes.parse_size(text)
+
+
+def test_parse_count():
+    assert simulate.parse_count("10") == 10
+    for text in ("", "0", "-1", "1.5", "\u0661"):
+        with pytest.raises(argparse.ArgumentTypeError, match="not a positive whole number"):
+            simulate.parse_count(text)
+
+
 # diskmap.py
+
+@pytest.mark.parametrize("text", ["C", "c", "C:", "c:\\", "C:/"])
+def test_parse_drive(text):
+    assert diskmap.parse_drive(text) == "C:"
+
+
+@pytest.mark.parametrize("text", ["", "CC", "1:", "C:\\dir", "\\\\server\\share"])
+def test_invalid_drive(text):
+    with pytest.raises(argparse.ArgumentTypeError, match="not a drive letter"):
+        diskmap.parse_drive(text)
+
 
 def u16(text):
     return text.encode("utf-16-le", "surrogatepass")

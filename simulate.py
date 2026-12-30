@@ -17,14 +17,15 @@ import argparse
 import csv
 import importlib
 import importlib.util
+import re
 import sys
 from pathlib import Path
 
-from gaps import format_size, parse_count, parse_size
 from simulator.drawing import draw, overview, parse_drawing
 from simulator.drives import DRIVES
 from simulator.generate import PROFILES, make_disk, make_puzzle
 from simulator.maps import MapError, read_map, write_map
+from simulator.sizes import format_size, parse_size
 from simulator.trial import check_puzzle, measure, run_trial
 
 ALGORITHMS = Path(__file__).resolve().parent / "algorithms"
@@ -252,6 +253,12 @@ def run_bench(args):
             if trial.problem:
                 print(f"    FAILED: {trial.problem}", flush=True)
     return 1 if failed else 0
+
+
+def parse_count(text):
+    if not re.fullmatch(r"\d+", text, re.ASCII) or int(text) < 1:
+        raise argparse.ArgumentTypeError(f"not a positive whole number: {text!r}")
+    return int(text)
 
 
 def parse_share(text):

@@ -1,12 +1,12 @@
 [project]
 name = "defrag"
 version = "0.1.0"
-description = "List the free-space gaps on a Windows volume"
+description = "Try out defragmentation algorithms on simulated Windows volumes"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = []
 
-# Not called "dev", which uv would install for everyone who runs gaps.py.
+# Not called "dev", which uv would install for everyone who runs a script.
 [dependency-groups]
 lint = [
     {include-group = "test"},  # pyrefly also checks the tests
@@ -19,8 +19,7 @@ test = [
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["."]  # where gaps.py is
-tmp_path_retention_policy = "failed"  # some tests copy large files
+pythonpath = ["."]  # where the scripts are
 
 [tool.ruff.lint]
 extend-select = ["PTH"]  # use pathlib instead of os.path and open()
