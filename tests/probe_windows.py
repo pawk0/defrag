@@ -679,6 +679,98 @@ def probe_big_refused():
     cleanup(base)
 
 
+def reserved():
+    info = tw.run("fsutil", "fsinfo", "ntfsinfo", DRIVE).stdout
+    return "; ".join(" ".join(text.split()) for text in re.findall(
+        r"(?:Free Clusters|Total Reserved|Reserved For)[^\n]*", info))
+
+
+def probe_reserved():
+    """How much space has to be left for a move of a certain size?"""
+    base = folder("reserved")
+    path = write(base / "a.bin", 700)
+    sizes = [1, 2, 4, 8, 16, 32, 64, 128, 256, 512]
+    small = [write(base / f"release{n}.bin", n) for n in sizes]
+    fill(base, 0)
+    held = take_map()[0].free
+    available = 0
+    for i in range(len(sizes) + 1):
+        if i:
+            small[i - 1].unlink()
+            flush()
+            available += sizes[i - 1]
+        disk, _ = take_map()
+        home = disk.file(in_map(path)).start
+        results = []
+        for count in sorted({1, 2, available - 1, available, available + 1, 2 * available, 600}):
+            gap = disk.largest_gap()
+            if count < 1 or count > min(gap[1], 700):
+                continue
+            error = move(path, gap[0], 0, count)
+            now = take_map()[0].file(in_map(path)).extents
+            moved = sum(n for _, lcn, n in now if gap[0] <= lcn < sum(gap))
+            results.append(f"{count}:{'ok' if not error else error[:3] + f'({moved} moved)'}")
+            if moved:
+                back = move(path, home, 0, moved)
+                if back:
+                    results.append(f"back:{back[:3]}")
+                    break
+        print(f"  {disk.free} free in the bitmap, {disk.free - held} more than when full, "
+              f"largest gap {disk.largest_gap()[1]}: {' '.join(results)}")
+    print("  ", reserved())
+    cleanup(base)
+
+
+def probe_overlap():
+    """Can a file be moved by less than its size?"""
+    base = folder("overlap")
+    size = 3000
+    path = write(base / "a.bin", size)
+    disk, _ = take_map()
+    place = max(disk.gaps(), key=lambda gap: gap[1])[0] + 500
+    far = place + 2 * size + 100
+    for shift in 1, 16, 17, 64, 100, 128, 129, 255, 256, 257, 512, 1000, 2047, 2048, 2999:
+        texts = []
+        for start, target in (place + shift, place), (place, place + shift):
+            assert not move(path, far, 0, size)
+            assert not move(path, start, 0, size)
+            error = move(path, target, 0, size)
+            now = take_map()[0].file(in_map(path)).extents
+            moved = sum(n for vcn, lcn, n in now if lcn - vcn == target)
+            texts.append(f"{error[:20] if error else 'accepted'}, {moved} of {size} moved")
+        print(f"  by {shift}: down {texts[0]}; up {texts[1]}")
+    # In pieces of 10, with a cluster between them. The first one is where it should be.
+    assert not move(path, far, 0, size)
+    for vcn in range(0, 300, 10):
+        assert not move(path, place + vcn // 10 * 11, vcn, 10)
+    for title, args in [("all", (place, 0, 300)), ("all but the first", (place + 10, 10, 290))]:
+        error = move(path, *args)
+        now = take_map()[0].file(in_map(path)).extents
+        print(f"  pieces pushed together, {title}: {error or 'accepted'}; {short(now)}")
+    cleanup(base)
+
+
+def probe_chunks():
+    """How much was moved before a move is refused?"""
+    base = folder("chunks")
+    blocker = write(base / "blocker.bin", 1)
+    path = write(base / "a.bin", 3000)
+    disk, _ = take_map()
+    place = max(disk.gaps(), key=lambda gap: gap[1])[0] + 500
+    assert not move(path, place, 0, 3000)
+    target = place + 5000
+    for offset in 0, 1, 15, 16, 17, 63, 64, 65, 127, 128, 129, 255, 256, 257, 511, 512, 513, \
+            1023, 1024, 1025, 2047, 2048, 2049, 2999:
+        assert not move(blocker, target + offset, 0, 1)
+        error = move(path, target, 0, 3000)
+        now = take_map()[0].file(in_map(path)).extents
+        moved = sum(n for vcn, lcn, n in now if lcn - vcn == target)
+        print(f"  target free up to {offset}: {error or 'accepted'}, {moved} moved")
+        if moved:
+            assert not move(path, place, 0, moved)
+    cleanup(base)
+
+
 def probe_metadata():
     """When do lists of extents take clusters, and does the MFT grow?"""
     base = folder("metadata")
@@ -720,7 +812,10 @@ def probe_wof():
     base = folder("wof")
     path = base / "program.exe"
     path.write_bytes(b"".join(os.urandom(100) + bytes(400) for _ in range(2000)))
-    print("  ", tw.run("compact", "/c", "/exe:xpress4k", str(path)).stdout.strip()[-120:])
+    flush()
+    for command in ["/c", "/exe:xpress4k"], ["/c", "/f", "/exe:lzx"]:
+        result = tw.run("compact", *command, str(path))
+        print("  ", " ".join((result.stdout + result.stderr).split()))
     disk, _ = take_map()
     for file in disk.files:
         if file.path.startswith("\\wof"):
