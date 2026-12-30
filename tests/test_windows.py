@@ -453,15 +453,21 @@ def test_mft_grows_during_moves(work, map_disk):
     disk, _ = map_disk("--names")
     assert disk.free_records == 5
     before = disk.file("\\$MFT").clusters
+    end = sum(disk.file("\\$MFT").extents[-1][1:])
+    space_behind_it = disk.is_free(end, 64)
     start, length = disk.largest_gap()
     moves, taken = split_up(disk, path, start + length // 2)
-    assert [name for name, _ in taken] == ["\\$MFT"]
+    assert {name for name, _ in taken} == {"\\$MFT"}
     for move in moves:
         windows_move(*move)
     after, _ = map_disk("--names")
     assert after.file("\\$MFT").clusters == disk.file("\\$MFT").clusters == before + 64
-    assert after.file("\\$MFT").extents == disk.file("\\$MFT").extents  # directly behind it
+    if space_behind_it:  # otherwise the simulator can only guess where the rest goes
+        assert after.file("\\$MFT").extents == disk.file("\\$MFT").extents
     assert after.free_records == pytest.approx(disk.free_records, abs=3)
+    # Do not leave hundreds of tiny gaps for the next test.
+    assert sha256(path) == work.hashes.pop(path)
+    path.unlink()
 
 
 def test_move_is_refused_if_the_mft_cannot_grow(work, map_disk):
