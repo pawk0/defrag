@@ -2,6 +2,8 @@
 
 from collections import deque
 
+from simulator.disk import MoveError
+
 # How many files that are too large for a gap to pass over in search of one that fits
 LOOK_AHEAD = 1000
 # A file that only has to move by a fraction of its size moves in steps of that distance.
@@ -23,8 +25,13 @@ def arrange(disk, files):
         free = disk.free
         targets = plan(disk, files)
         for file in sorted(targets, key=targets.__getitem__):
-            if not place(disk, file, targets):
-                break
+            try:
+                if not place(disk, file, targets):
+                    break
+            except MoveError:
+                if disk.free == free:
+                    raise
+                break  # NTFS has taken clusters where the rest of a file should have gone
         if disk.free == free or not disk.available:
             return
         files += [file for file in disk.files if file not in known]

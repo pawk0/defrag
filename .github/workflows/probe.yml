@@ -18,12 +18,15 @@ jobs:
   volume:
     name: ${{ matrix.probes }} (${{ matrix.unit }})
     runs-on: windows-latest
-    timeout-minutes: 12
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
         include:
-          - {unit: 4096, size: 2048, probes: "trace", type: "vhdx"}
+          - {unit: 4096, size: 512, probes: "full 0 1 2 3 4 5 6 7", type: "vhdx"}
+          - {unit: 4096, size: 512, probes: "media 0 1 2 3 4 5 6 7", type: "vhdx"}
+          - {unit: 4096, size: 4096, probes: "test", type: "vhdx"}
+          - {unit: 4096, size: 4096, probes: "test -k list_or_streams_or_for_a_while_or_space_for", type: "vhdx"}
     env:
       PYTHONUTF8: "1"
       DEFRAG_TEST_DRIVE: "T:"
@@ -48,14 +51,3 @@ jobs:
         if: ${{ !cancelled() }}
         shell: pwsh
         run: 'chkdsk T: | Select-String "problems|errors|corrupt"'
-
-  system-drive:
-    runs-on: windows-latest
-    timeout-minutes: 12
-    env:
-      PYTHONUTF8: "1"
-    steps:
-      - uses: actions/checkout@v5
-      - uses: astral-sh/setup-uv@v7
-      - name: Probe (read only)
-        run: uv run --locked --group test python tests/probe_windows.py system

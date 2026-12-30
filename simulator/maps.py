@@ -6,6 +6,7 @@ file, folder index or other NTFS stream that has clusters, all as JSON:
     {"format": "defrag map", "version": 1, "cluster_size": 4096, "clusters": 1000,
      "reserved": 100, "record_size": 1024, "free_records": 50}
     {"path": "\\\\a.txt", "extents": [[500, 8], [120, 3]], "modified": 1700000000}
+    {"path": "\\\\b.txt", "extents": [[600, 90]], "others": [344, 96]}
     {"path": "\\\\$Boot", "extents": [[0, 2]], "fixed": "system file"}
 
 Extents are [first cluster, cluster count] in file order. The first cluster is -1 for a
@@ -13,6 +14,11 @@ hole in a compressed or sparse file. "fixed" says why something cannot be moved.
 clusters that nothing in the map claims are free. Windows keeps as many of them as
 "reserved" says to itself. "free_records" of "record_size" bytes each can be used in the
 MFT before it has to grow. In older maps these three are missing, and Disk assumes the usual.
+
+"others" says how many bytes there are in the first record of the file in the MFT besides
+its streams with clusters, such as its real names, and how many of the list that a file in
+many pieces has, see records.py. It is missing if the file is too small to ever need such a
+list, and in older maps.
 """
 
 import gzip
@@ -46,7 +52,7 @@ def write_map(path, disk):
                 extents.append((lcn, count))
                 end = vcn + count
             entry = {"path": file.path, "extents": extents}
-            for key in "fixed", "modified", "accessed":
+            for key in "fixed", "modified", "accessed", "others":
                 if value := getattr(file, key):
                     entry[key] = value
             # This escapes everything but ASCII, which also takes care of halves of
@@ -61,8 +67,12 @@ def read_file(entry):
         if lcn != HOLE:
             extents.append((vcn, lcn, count))
         vcn += count
+    others = entry.get("others")
+    if others is not None:
+        in_record, in_list = others
+        others = int(in_record), int(in_list)
     return File(entry["path"], extents, entry.get("fixed"),
-                entry.get("modified", 0), entry.get("accessed", 0))
+                entry.get("modified", 0), entry.get("accessed", 0), others)
 
 
 def read_map(path):

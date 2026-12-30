@@ -240,24 +240,75 @@ def split_up(disk, file, start):
     return taken
 
 
-# All numbers in the next two tests are from Windows Server 2025.
-@pytest.mark.parametrize(("size", "name_length", "first", "most_further"), [
-    (1024, 5, 230, 21),
-    (1024, 64, None, 17),
-    (1024, 204, None, 8),
-    (4096, 5, 1248, None),
-])
-def test_room_in_records(size, name_length, first, most_further):
-    if first:
-        def in_pieces(count):
-            return [(i, 50_000 + 2 * i, 1) for i in range(count)] + [(count, 2003, 5000)]
+def files_with(names, streams=()):
+    """Return a file of 7000 clusters with names of these lengths and [(stream, clusters), ...]."""
+    others = (records.TIMES + sum(map(records.name_size, names)),
+              records.entry_size() * (1 + len(names)))
+    files = [File("\\a.bin", [(0, 2003, 7000)], others=others)]
+    for i, (name, clusters) in enumerate(streams):
+        files.append(File(f"\\a.bin:{name}", [(0, 10_003 + 7000 * i, clusters)], others=others))
+    return files
 
-        room = records.room_for_extents(size, name_length)
-        assert records.extents_size(in_pieces(first - 2)) <= room
-        assert records.extents_size(in_pieces(first + 2)) > room
-    if most_further:
-        assert records.list_fits(size, name_length, most_further)
-        assert not records.list_fits(size, name_length, most_further + 1)
+
+def first_changes(disk, moves):
+    """Return after which move there is a further record, and a list with clusters."""
+    further = None
+    for i, (file, vcn) in enumerate(moves):
+        disk.move(file, (59_000 if ":" in file.path else 50_000) + vcn, vcn, 1)
+        if further is None and any(own.records for own in disk.files):
+            further = i
+        if any(own.path.endswith(records.LIST) for own in disk.files):
+            return further, i
+    return further, None
+
+
+# All numbers in the next tests are from Windows Server 2025.
+@pytest.mark.parametrize(("names", "further", "with_clusters"), [
+    ([5], 69, 968),
+    ([24], 65, 880),
+    ([64], 57, 792),
+    ([204], 29, 396),
+    ([24, 24], 51, 660),  # a hard link
+    ([12, 24], 53, 704),  # a short 8.3 name
+    ([12, 64], 45, 572),
+])
+def test_longer_and_more_names_leave_less_room(names, further, with_clusters):
+    disk = Disk(130_799, files_with(names), reserved=0)
+    file = disk.file("\\a.bin")
+    moves = [(file, vcn) for vcn in range(0, 7000, 2)]
+    assert first_changes(disk, moves) == (further, with_clusters)
+
+
+@pytest.mark.parametrize(("in_turns", "streams", "further", "with_clusters"), [
+    (False, [("s", 7000)], 61, 792),
+    (True, [("s", 7000)], 62, 968),
+    (False, [("small0", 2), ("small1", 2), ("small2", 2)], 43, 440),
+])
+def test_streams_share_the_first_record(in_turns, streams, further, with_clusters):
+    disk = Disk(130_799, files_with([5], streams), reserved=0)
+    files = [disk.file("\\a.bin"), disk.file(f"\\a.bin:{streams[0][0]}")]
+    moves = [(file, vcn) for vcn in range(0, 7000, 2) for file in files[:1 + in_turns]]
+    assert first_changes(disk, moves) == (further, with_clusters)
+
+
+def test_streams_share_a_list():
+    disk = Disk(130_799, files_with([5], [("s", 7000)]), reserved=0)
+    for file in disk.file("\\a.bin"), disk.file("\\a.bin:s"):
+        first_changes(disk, [(file, vcn) for vcn in range(0, 7000, 2)])
+        for vcn in range(0, 7000, 2):
+            disk.move(file, (90_000 if ":" in file.path else 80_000) + vcn, vcn, 1)
+        assert len(file.records) == 79
+    assert disk.file("\\a.bin::$ATTRIBUTE_LIST").clusters == 2
+    assert disk.copy().gaps() == disk.gaps()
+
+
+def test_the_largest_part_leaves_the_first_record():
+    disk = Disk(130_799, files_with([5], [("s", 7000)]), reserved=0)
+    contents, stream = disk.file("\\a.bin"), disk.file("\\a.bin:s")
+    first_changes(disk, [(contents, vcn) for vcn in range(0, 80, 2)])
+    assert contents.records == []
+    first_changes(disk, [(stream, vcn) for vcn in range(0, 60, 2)])
+    assert (contents.records, stream.records) == ([0], [])
 
 
 def test_size_of_extents():
@@ -272,20 +323,60 @@ def test_size_of_extents():
 def test_records_are_split_in_half():
     in_a_row = [(i, 1000 + 2 * i, 1) for i in range(400)]
     room = records.room_for_extents(1024)
-    assert room == 896
-    assert records.split(in_a_row[:290], room) is None
-    middle = records.split(in_a_row[:300], room)
-    assert middle and 145 <= middle <= 150  # 147 on Windows
+    assert room == 888
+    assert records.extents_size(in_a_row[:295]) == 887  # the next one needs 3 bytes
+    assert records.split(in_a_row[:295], room) is None
+    assert records.split(in_a_row[:296], room) == 147
     assert records.split([(0, 1000, 1)], 1) is None
-    starts = records.pack(in_a_row, 100, room)
-    assert starts[0] == 0 and len(starts) == 2 and 290 <= starts[1] <= 300
-    assert records.pack(in_a_row[:20], 100, room) == []
+    assert records.pack(in_a_row, room) == [0, 295]
+    assert records.pack(in_a_row[:20], room) == [0]
+    assert records.room_for_extents(1024, len("s")) == 880
+
+
+@pytest.mark.parametrize(("in_next", "expected"), [
+    (146, [0, 147]),  # 887 bytes together
+    (147, [0, 147, 296]),
+])
+def test_half_of_a_record_can_go_to_the_next(in_next, expected):
+    extents = [(i, 1000 + 2 * i, 1) for i in range(296 + in_next)]
+    own = records.Records(1024, records.usual_others(5), {"\\a": (extents, [0, 296])}, False)
+    own.split_full("\\a", (5, 6))
+    assert own.starts == {"\\a": expected}
+
+
+def test_a_move_is_like_moving_one_piece_after_the_other():
+    rng = random.Random(3)
+    further = 0
+    for _ in range(12):
+        extents = []
+        lcn = 1000
+        for _ in range(rng.randint(300, 900)):
+            count = rng.choice([1, 1, 2, 3])
+            extents.append((sum(extents[-1][::2]) if extents else 0, lcn, count))
+            lcn += count + rng.randint(1, 100)
+        at_once = Disk(600_000, [File("\\a.bin", extents)])
+        by_hand = at_once.copy()
+        for vcn, _, count in extents:
+            by_hand.move(by_hand.file("\\a.bin"), 200_000 + vcn, vcn, count)
+        file = at_once.file("\\a.bin")
+        at_once.move(file, 200_000)
+        assert file.records == by_hand.file("\\a.bin").records
+        assert file.fragments == 1
+        further += len(file.records) - len(records.pack(extents, records.room_for_extents(1024)))
+    assert further > 0  # although the file is in one piece at the end
 
 
 def test_owner_path():
     for path in "\\a\\b.txt", "\\a\\b.txt:stream", "\\a\\b.txt::$ATTRIBUTE_LIST", "\\a\\b.txt\\":
         assert records.owner_path(path) == "\\a\\b.txt"
-    assert records.owner_path("\\") == ""
+    assert records.owner_path("\\a\\b:$I30:$BITMAP") == records.owner_path("\\a\\b\\")
+    assert records.owner_path("\\") == records.owner_path(":$I30:$BITMAP") == ""
+
+
+def test_stream_name():
+    for path, name in {"\\a": "", "\\a:s": "s", "\\a\\": "$I30", "\\a:$I30:$BITMAP": "$I30",
+                       "\\": "$I30", "\\a::$ATTRIBUTE_LIST": ""}.items():
+        assert records.stream_name(path) == name
 
 
 def test_list_needs_clusters():
@@ -377,14 +468,69 @@ def test_move_is_refused_without_space_for_the_mft():
     assert disk.available == 0
 
 
+def disk_before_a_list(available, free_records=None, cluster_size=4096):
+    """Return a disk where the next record of a file means that its list needs clusters."""
+    files = files_with([5])
+    if free_records is not None:
+        files.append(File(MFT, [(0, 0, 256 * 1024 // cluster_size)], "system file"))
+    disk = Disk(130_799, files, cluster_size, 0, free_records=free_records)
+    file = disk.file("\\a.bin")
+    split_up_to = 968  # see above
+    for vcn in range(0, 2 * split_up_to, 2):
+        disk.move(file, 50_000 + vcn, vcn, 1)
+    assert len(file.records) == 21
+    disk.reserved = disk.free - available
+    return disk, file, 2 * split_up_to
+
+
+# How it is on Windows with exactly this many clusters
+@pytest.mark.parametrize(("cluster_size", "for_mft", "for_list"), [(4096, 64, 1), (512, 512, 2)])
+def test_no_space_for_the_list(cluster_size, for_mft, for_list):
+    if for_list > 1:
+        disk, file, vcn = disk_before_a_list(for_list - 1, None, cluster_size)
+        free = disk.free
+        with pytest.raises(MoveError, match="the list of its records needs space"):
+            disk.move(file, 50_000 + vcn, vcn, 1)
+        assert (len(file.records), disk.free) == (21, free)
+
+    disk, file, vcn = disk_before_a_list(for_mft + for_list - 1, 21, cluster_size)
+    assert disk.free_records == 0
+    before = file.extents[:]
+    with pytest.raises(MoveError, match="the list of its records needs space"):
+        disk.move(file, 50_000 + vcn, vcn, 1)
+    # The MFT has grown nevertheless.
+    assert disk.file(MFT).clusters == 2 * for_mft
+    assert (disk.available, disk.free_records) == (for_list - 1, 256)
+    assert (len(file.records), file.extents) == (21, before)
+    assert disk.copy().gaps() == disk.gaps()
+
+    disk, file, vcn = disk_before_a_list(for_mft + for_list, 21, cluster_size)
+    disk.move(file, 50_000 + vcn, vcn, 1)
+    assert (disk.available, disk.free_records, len(file.records)) == (0, 255, 22)
+    assert disk.file("\\a.bin::$ATTRIBUTE_LIST").clusters == for_list
+
+
+def test_ntfs_does_not_take_what_a_move_has_just_freed():
+    disk, file, vcn = disk_before_a_list(100)
+    # The only gap of one cluster will be the one that the move leaves behind.
+    disk = Disk(disk.clusters, [*disk.files, File("\\others", [
+        (lcn, lcn, 1) for lcn, count in disk.gaps() if count == 1])], reserved=0)
+    file.records = file.records[:]
+    source = 2003 + vcn
+    disk.move(file, 50_000 + vcn, vcn, 1)
+    assert disk.is_free(source, 1)
+    assert disk.file("\\a.bin::$ATTRIBUTE_LIST").start != source
+
+
 def test_free_records_are_estimated():
     files = [File(MFT, [(0, 0, 64)], "system file"), File("\\a", [(0, 64, 1)]),
              File("\\a:stream", [(0, 65, 1)]),
              File("\\b", [(i, 100 + 2 * i, 1) for i in range(1000)])]
     disk = Disk(10_000, files)
-    further = len(disk.copy()._records(files[3]))
+    free = disk.free_records
+    further = len(files[3].records or [])
     assert 3 <= further <= 5
-    assert disk.free_records == 256 - 24 - 3 - further
+    assert free == 256 - 24 - 3 - further
     assert Disk(10_000, files[1:]).free_records is None
     assert Disk(10_000, files[:2], record_size=4096).free_records == 64 - 24 - 2
 
@@ -487,6 +633,36 @@ def test_only_the_longest_gaps_are_known():
     assert volume.create("\\c", 70).extents == [(0, 7000, 70)]
 
 
+def test_only_the_longest_gaps_are_known_later_too():
+    # The same gaps on Windows: from 1 to 150 clusters in one page of the bitmap
+    volume = make_volume(32768, *((200 * count, count) for count in range(1, 151)))
+
+    def sizes(count):
+        name = f"\\{len(volume.disk.files)}"
+        return [lcn // 200 for _, lcn, _ in volume.create(name, count).extents]
+
+    assert sizes(1) == [87]
+    assert sorted(sizes(sum(range(87, 151)) - 1)) == list(range(87, 151))
+    assert [sizes(100) for _ in range(5)] == [[86, 23], [85, 24], [84, 25], [83, 26], [82, 27]]
+    assert sizes(1) == [23]  # what is left of it, and not one of the smaller ones
+
+
+def test_the_mft_grows_into_space_that_is_known():
+    volume = Ntfs(Disk(800, [File("\\$MFT", [(0, 100, 10)], "system file")]))
+    volume.create("\\a", 690)
+    volume.create("\\b", 10)  # half of the zone is given up for this
+    volume.create("\\c", 41)  # and then the rest
+    mft = volume.disk.file("\\$MFT")
+    volume.disk.delete(volume.disk.file("\\b"))
+    volume.disk.delete(volume.disk.file("\\c"))
+    volume._look_for_more()
+    start = sum(mft.extents[-1][1:])
+    volume.place(mft, 5)
+    assert mft.extents == [(0, 100, 15)]
+    assert volume.create("\\d", volume.disk.free).extents[0][1] >= start + 5
+    assert volume.disk.free == 0
+
+
 def test_files_written_bit_by_bit():
     volume = make_volume(1000, (10, 1), (20, 3), (30, 4), (40, 100))
     file = volume.create("\\a", 6, bit_by_bit=True)
@@ -516,7 +692,8 @@ def test_space_behind_the_mft_is_kept_free():
 @pytest.mark.parametrize("name", simulate.algorithm_names())
 def test_algorithms_make_no_mistakes(name):
     algorithm = simulate.load_algorithm(name)
-    for number in range(400):
+    # In the last two, NTFS takes a cluster where the rest of a file should have gone.
+    for number in [*range(400), 713, 912]:
         _, trial = check_puzzle(algorithm, number, HDD)
         assert trial.problem is None, number
 
@@ -743,10 +920,11 @@ def test_map_round_trip(tmp_path):
 
 def test_records_in_a_map(tmp_path):
     path = tmp_path / "disk.map.gz"
-    files = [File(MFT, [(0, 0, 64)], "system file")]
-    write_map(path, Disk(100, files, record_size=4096, free_records=7))
+    files = [File(MFT, [(0, 0, 64)], "system file"), File("\\a", [(0, 64, 9)], others=(344, 96))]
+    write_map(path, Disk(100, files, record_size=4096, free_records=7).copy())
     disk = read_map(path)
     assert (disk.record_size, disk.free_records) == (4096, 7)
+    assert [file.others for file in disk.files] == [None, (344, 96)]
 
 
 HEADER = '{"format": "defrag map", "version": 1, "cluster_size": 4096, "clusters": 9}\n'
@@ -935,14 +1113,14 @@ def layout_name(parent, name, flags):
     return 0, struct.pack("<IIQII", 0, flags, parent, len(text), 0) + text
 
 
-def layout_stream(identifier, kind, pointers, flags=0, attribute_flags=0):
+def layout_stream(identifier, kind, pointers, flags=0, attribute_flags=0, size=0):
     """pointers is [(next vcn, lcn), ...]"""
     text = u16(identifier)
     text += bytes(-(48 + len(text)) % 8)
     extents = struct.pack("<I4xI4xq", 3, len(pointers), 0)
     extents += b"".join(struct.pack("<qq", *pointer) for pointer in pointers)
     return 4, struct.pack(
-        "<IIIIqqIIII", 1, 0, flags, 48 + len(text) if pointers else 0, 0, 0, 0, kind,
+        "<IIIIqqIIII", 1, 0, flags, 48 + len(text) if pointers else 0, 0, size, 0, kind,
         attribute_flags, len(u16(identifier)),
     ) + text + extents
 
@@ -1025,6 +1203,37 @@ def test_hidden_names(monkeypatch):
         "\\2\\", "\\2\\2.txt", "\\2\\2.txt:2", "\\2\\1.txt",
         "\\pagefile.sys", "\\1",  # .bin is rare here, so it is hidden too
     ]
+
+
+def test_what_else_is_in_the_first_record():
+    # From C: of Windows Server 2025, where the whole records have 608 and 472 bytes
+    for names, size in (["N" * 8, "N" * 16], 608), (["N" * 5], 472):
+        entry, = parse(layout_file(50, [layout_name(5, name, 0) for name in names], [
+            layout_stream("::$STANDARD_INFORMATION", 0x10, [], size=72),
+            layout_stream("::$FILE_NAME", 0x30, [], size=82),
+            layout_stream(":$I30:$INDEX_ROOT", 0x90, [], size=56),
+            layout_stream("", 0xA0, [(1, 500)], size=4096),
+            layout_stream(":$I30:$BITMAP", 0xB0, [], size=8),
+        ]))
+        others = diskmap.what_else(entry)
+        index = records.extents_attribute_size(6, len("$I30"))
+        assert others == (size - index - (1024 - records.capacity(1024)), 32 * (1 + len(names)) + 80)
+    # The contents of a file that Windows has compressed on its own are nothing but a hole.
+    entry, = parse(layout_file(51, [layout_name(5, "N", 0)], [
+        layout_stream("", 0x80, [(912, -1)], 0, 0x200),
+        layout_stream(":WofCompressedData:$DATA", 0x80, [(87, 2320)]),
+    ]))
+    assert diskmap.what_else(entry) == (records.name_size(1) + 80, 64)
+
+
+def test_hidden_names_do_not_change_the_records():
+    entries = parse(layout_file(50, [layout_name(5, "N" * 200, 3)], [
+        layout_stream("::$STANDARD_INFORMATION", 0x10, [], size=72),
+        layout_stream("", 0x80, [(17, 500)]),
+    ]), layout_file(51, [layout_name(5, "small", 3)], [layout_stream("", 0x80, [(16, 600)])]))
+    for keep_names in True, False:
+        files = diskmap.list_files(entries, keep_names)
+        assert [file.others for file in files] == [records.usual_others(200), None]
 
 
 def test_folders_in_a_circle():
