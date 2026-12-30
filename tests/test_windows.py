@@ -97,6 +97,13 @@ def patient_move(path, lcn, vcn, count):
     return windows_move(path, lcn, vcn, count)
 
 
+def remount():
+    """Mount the test drive again, so that nothing is waiting to be freed any more."""
+    run("fsutil", "volume", "flush", DRIVE)
+    result = run("fsutil", "volume", "dismount", DRIVE)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
 def sha256(path):
     """Files are compared by hash, as pytest is very slow to show how large ones differ."""
     return hashlib.sha256(path.read_bytes()).hexdigest()
@@ -729,6 +736,7 @@ def test_space_for_the_mft_and_a_list(work, map_disk, available, accepted):
                 break
             create_files(small, islice(numbers, disk.free_records))
         assert (disk.available, disk.free_records) == (available, 0)
+        remount()
         disk.file(own).records = begin[:]
         size = disk.file(MFT).clusters
 
@@ -786,9 +794,7 @@ class RealNtfs(Ntfs):
 
     def restart(self):
         super().restart()
-        run("fsutil", "volume", "flush", DRIVE)
-        result = run("fsutil", "volume", "dismount", DRIVE)
-        assert result.returncode == 0, result.stdout + result.stderr
+        remount()
 
     def extend(self, file, count, bit_by_bit=False):
         super().extend(file, count, bit_by_bit)

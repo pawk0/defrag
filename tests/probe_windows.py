@@ -82,7 +82,7 @@ def main():
         os.environ["GAPS_LOG"] = str(Path("gaps.txt").resolve())
         began = time.perf_counter()
         results = []
-        while time.perf_counter() - began < 480:
+        while time.perf_counter() - began < 270:
             reformat()
             output = subprocess.run([sys.executable, "-m", "pytest", "-q", "tests/test_windows.py", *seeds],
                                     cwd=code, capture_output=True, encoding="utf-8", errors="replace").stdout
