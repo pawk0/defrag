@@ -9,6 +9,7 @@ from bisect import bisect_left, bisect_right
 from contextlib import suppress
 from itertools import pairwise
 from operator import itemgetter
+from weakref import WeakSet
 
 from simulator import records
 from simulator.ntfs import Ntfs
@@ -114,6 +115,9 @@ class Disk:
         self.on_take = None
         self.record_size = record_size  # bytes, of the records in the MFT
         self._free_records = free_records  # how many can be used before the MFT has to grow
+        # Every Ntfs that writes to this, as each has its own list of gaps. They are not kept
+        # alive, because _take_for_ntfs needs one just for a moment.
+        self._volumes = WeakSet()
         self._taken = []  # arguments for on_take, until on_move has been called
         self._capacity = records.capacity(record_size)
         self._most_others = records.usual_others(255)[0]  # with the longest possible name
@@ -233,6 +237,10 @@ class Disk:
 
     # Changing it
 
+    def add_volume(self, volume):
+        """Call volume.forget(lcn, count) from now on whenever clusters are taken."""
+        self._volumes.add(volume)
+
     def move(self, file, lcn, vcn=0, count=None):
         """Move clusters of a file to free clusters that start at lcn.
 
@@ -343,6 +351,7 @@ class Disk:
 
         self._replace_extents(file, first, old, new)
         self._take(lcn, count)
+        self._tell_volumes(lcn, count)
         for source in sources:
             self._release(*source)
         return sources
@@ -368,6 +377,14 @@ class Disk:
         if start + length > lcn + count:
             self._gaps.add(lcn + count, start + length - lcn - count)
         self.free -= count
+
+    def _tell_volumes(self, lcn, count):
+        """Let NTFS know that a file got clusters. What is freed it only notices later.
+
+        This is not in _take, which is also used to set clusters aside for a moment.
+        """
+        for volume in self._volumes:
+            volume.forget(lcn, count)
 
     def _release(self, lcn, count):
         self.free += count
@@ -534,6 +551,7 @@ class Disk:
         new = merge_extents([*old, (end, lcn, count)])
         self._replace_extents(file, max(len(file.extents) - 1, 0), old, new)
         self._take(lcn, count)
+        self._tell_volumes(lcn, count)
         file.clusters += count
         file.records = None
 

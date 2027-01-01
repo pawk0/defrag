@@ -35,6 +35,7 @@ class Ntfs:
             size = min(disk.clusters // ZONE_SHARE, LARGEST_ZONE // disk.cluster_size)
             self._whole_zone = start, min(start + size, disk.clusters)
         self.restart()
+        disk.add_volume(self)
 
     def restart(self):
         """Mount the volume again, as when Windows starts."""
@@ -91,17 +92,18 @@ class Ntfs:
             if gap and gap[0] == end < self._zone[1]:
                 piece = min(count, gap[1], self._zone[1] - end)
                 self.disk.append(file, end, piece)
-                self._forget(end, piece)
                 count -= piece
         while count:
             lcn, space = self._find_gap(file, count)
             piece = min(count, space)
             self.disk.append(file, lcn, piece)
-            self._forget(lcn, piece)
             count -= piece
 
-    def _forget(self, lcn, count):
-        """Note that clusters are no longer free. They can be ones that were not known."""
+    def forget(self, lcn, count):
+        """Note that clusters are no longer free. They can be ones that were not known.
+
+        The disk calls this whenever it gives clusters to a file, also during moves.
+        """
         end = lcn + count
         while (gap := self._known.last_until(end - 1)) and sum(gap) > lcn:
             start, length = gap
