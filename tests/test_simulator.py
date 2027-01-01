@@ -657,6 +657,60 @@ def test_freed_space_is_not_known_at_once():
     assert volume.create("\\e", 1).extents == [(0, 100, 1)]
 
 
+def test_new_files_stay_away_from_where_others_were_moved():
+    disk = Disk(100, [File("\\a", [(0, 0, 10)]), File("\\b", [(0, 50, 50)])])
+    volumes = Ntfs(disk), Ntfs(disk)
+    disk.move(disk.file("\\a"), 10)
+    assert volumes[0].create("\\c", 5).extents == [(0, 20, 5)]
+    assert volumes[1].create("\\d", 5).extents == [(0, 25, 5)]
+    # What the move has freed is only used when there is nothing else.
+    assert volumes[0].create("\\e", 21).extents == [(0, 30, 20), (20, 0, 1)]
+
+
+def test_new_files_stay_away_from_what_ntfs_took_during_moves():
+    disk = disk_with_mft(3)
+    volume = Ntfs(disk)
+    volume._look_for_more()  # so that the space behind the MFT is known
+    volume._look_for_more()
+    taken = split_up(disk, disk.file("\\a.bin"), 5000)
+    assert [path for _, path, *_ in taken] == [MFT]
+    volume.create("\\b.bin", disk.available)
+    assert disk.free == 0
+
+
+def test_writing_files_between_random_moves():
+    taken = 0
+
+    def count_taken(*_):
+        nonlocal taken
+        taken += 1
+
+    for number in range(300):
+        disk = make_puzzle(number)
+        disk.record_size = 1
+        disk = disk.copy()  # as record_size is only looked at in the beginning
+        disk.on_take = count_taken
+        volume = Ntfs(disk)
+        rng = random.Random(number)
+        for i in range(30):
+            if disk.available and rng.random() < 0.3:
+                volume.create(f"\\new {i}", rng.randint(1, min(disk.available, 10)))
+            files = [file for file in disk.files if file.movable]
+            if not files or not disk.free:
+                break
+            file = rng.choice(files)
+            vcn = rng.randrange(file.clusters)
+            lcn, space = rng.choice(disk.gaps())
+            with suppress(MoveError):
+                disk.move(file, lcn, vcn, rng.randint(1, min(file.clusters - vcn, space)))
+        volume.restart()
+        if disk.available:
+            volume.create("\\last", disk.available)
+        assert disk.free <= disk.reserved
+        Disk(disk.clusters, disk.files)  # raises an error if files overlap
+    assert taken > 100
+
+
 def test_only_the_longest_gaps_are_known():
     # 70 gaps of 1 to 70 clusters in one page of the bitmap, and a tiny one in the next
     gaps = [(100 * count, count) for count in range(1, 71)]
